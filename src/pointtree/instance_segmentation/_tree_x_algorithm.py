@@ -4,7 +4,7 @@ __all__ = ["TreeXAlgorithm"]
 
 import multiprocessing
 from pathlib import Path
-from typing import Any, cast, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, cast, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 from circle_detection import MEstimator, Ransac
 import numpy as np
@@ -66,13 +66,33 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
             set, the algorithm is not completely deterministic, as some of the dependencies cannot be configured
             accordingly.
 
+    If semantic segmentation labels are available for the input point cloud, they can be passed to the algorithm via
+    the :code:`classification` parameter of :code:`__call__`. The following constructor parameters control how these
+    labels are used. They only take effect if :code:`classification` is provided, and :code:`classification` must be
+    provided if any of them is set.
+
+    Parameters:
+        terrain_class_id: Class ID that designates terrain points. If set, the terrain classification using the CSF
+            algorithm is skipped, and the points with this class ID are used as terrain points for the construction of
+            the digital terrain model. If set to :code:`None`, the terrain points are detected using the CSF algorithm.
+        stem_class_id: Class ID that designates stem points. If set, only points with this class ID are considered in
+            the stem detection stage. If set to :code:`None`, all points within the stem search layer (restricted to
+            :code:`tree_class_ids` if set) are considered in the stem detection stage.
+        tree_class_ids: Class IDs that designate tree points (e.g., stem, branch, and foliage classes). If set, points
+            whose class ID is not contained in this list are excluded from the stem detection and the region growing
+            stage and are assigned the label :code:`invalid_tree_id`. If :code:`stem_class_id` is set, it is always
+            treated as a tree class, even if it is not contained in this list. If set to :code:`None`, all points are
+            considered in the stem detection and the region growing stage.
+
     The algorithm comprises the following steps:
 
     .. rubric:: 1. Terrain Classification Using the CSF Algorithm
 
     In the first step, the algorithm detects terrain points using the Cloth Simulation Filtering (CSF) algorithm \
     proposed in `Zhang, Wuming, et al. "An Easy-to-Use Airborne LiDAR Data Filtering Method Based on Cloth \
-    Simulation." Remote Sensing 8.6 (2016): 501 <https://doi.org/10.3390/rs8060501>`__.
+    Simulation." Remote Sensing 8.6 (2016): 501 <https://doi.org/10.3390/rs8060501>`__. If :code:`terrain_class_id` is
+    set and a :code:`classification` is passed to :code:`__call__`, this step is skipped and the points with the given
+    terrain class ID are used as terrain points instead.
 
     Parameters:
         csf_terrain_classification_threshold: Maximum height above the cloth a point can have in order
@@ -126,7 +146,9 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
     For this purpose, a horizontal layer is extracted from the point cloud that
     contains all points within a certain height range above the terrain (the height range is defined by
     :code:`stem_search_min_z` and :code:`stem_search_max_z`). This layer should be chosen so that it contains all tree
-    stems and as few other objects as possible. The points within this slice are downsampled using voxel-based
+    stems and as few other objects as possible. If semantic segmentation labels are provided, the layer is further
+    restricted to the points of class :code:`stem_class_id` (if set) and to the points whose class is contained in
+    :code:`tree_class_ids` (if set). The points within this slice are downsampled using voxel-based
     subsampling and then clustered in 2D using the DBSCAN algorithm proposed in
     `Ester, Martin, et al. "A Density-Based Algorithm for Discovering Clusters in Large Spatial Databases with Noise." \
     KDD. Vol. 96. No. 34, pp. 226-231. 1996. <https://dl.acm.org/doi/10.5555/3001460.3001507>`__ 
@@ -292,6 +314,9 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
 
     This stage aims to determine the complete sets of points that represent each tree. In particular, this involves
     segmenting the canopy points into individual tree crowns. To accomplish this, a region growing method is used.
+    If semantic segmentation labels are provided and :code:`tree_class_ids` is set, only the points whose class is
+    contained in :code:`tree_class_ids` are considered in the region growing, and all of them are treated as tree
+    points (i.e., the restrictions for terrain points described below do not apply).
     Before the region growing, the points are downsampled using voxel-based subsampling. In the first step, the region
     growing procedure selects an initial set of seed points for each tree. These should be points
     that are very likely to belong to the corresponding tree. In an iterative process, the sets of points assigned to
@@ -366,15 +391,21 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
         ValueError: If :code:`invalid_tree_id` is set to a value greater than one.
         ValueError: If :code:`stem_search_circle_fitting_min_stem_diameter` is greater than or equal to
             :code:`stem_search_circle_fitting_max_stem_diameter`.
+        ValueError: If :code:`terrain_class_id` is equal to :code:`stem_class_id` or contained in
+            :code:`tree_class_ids`.
     """
 
-    def __init__(  # pylint: disable=too-many-arguments, too-many-locals, too-many-statements
+    def __init__(  # pylint: disable=too-many-arguments, too-many-locals, too-many-statements, too-many-branches
         self,
         *,
         invalid_tree_id: int = -1,
         num_workers: Optional[int] = -1,
         visualization_folder: Optional[Union[str, Path]] = None,
         random_seed: int = 0,
+        # semantic classification parameters
+        terrain_class_id: Optional[int] = None,
+        stem_class_id: Optional[int] = None,
+        tree_class_ids: Optional[Sequence[int]] = None,
         # CSF parameters
         csf_terrain_classification_threshold: float = 0.5,
         csf_tree_classification_threshold: float = 0.5,
@@ -448,6 +479,20 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
 
         if stem_search_circle_fitting_min_stem_diameter >= stem_search_circle_fitting_max_stem_diameter:
             raise ValueError("Minimum stem diameter must be smaller than maximum stem diameter.")
+
+        if terrain_class_id is not None:
+            if terrain_class_id == stem_class_id:
+                raise ValueError("terrain_class_id and stem_class_id must be different.")
+            if tree_class_ids is not None and terrain_class_id in tree_class_ids:
+                raise ValueError("terrain_class_id must not be contained in tree_class_ids.")
+
+        self._terrain_class_id = terrain_class_id
+        self._stem_class_id = stem_class_id
+        self._tree_class_ids: Optional[LongArray] = None
+        if tree_class_ids is not None:
+            self._tree_class_ids = np.asarray(tree_class_ids, dtype=np.int64)
+            if stem_class_id is not None:
+                self._tree_class_ids = np.union1d(self._tree_class_ids, np.array([stem_class_id], dtype=np.int64))
 
         self._invalid_tree_id = invalid_tree_id
         self._num_workers = num_workers if num_workers is not None else 1
@@ -1833,7 +1878,7 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
 
         return full_instance_ids
 
-    def __call__(  # pylint: disable=too-many-locals, too-many-statements
+    def __call__(  # pylint: disable=too-many-locals, too-many-statements, too-many-branches
         self,
         xyz: FloatArray,
         intensities: Optional[FloatArray] = None,
@@ -1841,6 +1886,7 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
         crs: Optional[str] = None,
         stem_positions: Optional[FloatArray] = None,
         stem_diameters: Optional[FloatArray] = None,
+        classification: Optional[LongArray] = None,
     ) -> Tuple[LongArray, FloatArray, FloatArray]:
         r"""
         Runs the tree instance segmentation for the given point cloud.
@@ -1861,6 +1907,9 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
             stem_diameters: Known stem diameters at breast height to use instead of detecting the stems automatically.
                 Must be set together with :code:`stem_positions` and have the same length. If set to :code:`None`, the
                 stems are detected automatically.
+            classification: Semantic segmentation labels of all points in the point cloud. How the labels are used is
+                controlled by the constructor parameters :code:`terrain_class_id`, :code:`stem_class_id`, and
+                :code:`tree_class_ids`. If set to :code:`None`, no semantic segmentation labels are used.
 
         Returns:
             :Tuple of three arrays:
@@ -1877,12 +1926,19 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
             ValueError: If exactly one of :code:`stem_positions` and :code:`stem_diameters` is set to :code:`None`.
             ValueError: If :code:`stem_positions` and :code:`stem_diameters` are set and have different lengths, or if
                 :code:`stem_positions` does not have shape :math:`(S, 2)`.
+            ValueError: If :code:`classification` is not :code:`None` and :code:`xyz` and :code:`classification` have
+                different lengths.
+            ValueError: If any of the constructor parameters :code:`terrain_class_id`, :code:`stem_class_id`, or
+                :code:`tree_class_ids` is set but :code:`classification` is :code:`None`.
+            ValueError: If :code:`terrain_class_id` is set but :code:`classification` does not contain any point of
+                that class.
 
         Shape:
             - :code:`xyz`: :math:`(N, 3)`
             - :code:`intensities`: :math:`(N)`
             - :code:`stem_positions`: :math:`(S, 2)`
             - :code:`stem_diameters`: :math:`(S)`
+            - :code:`classification`: :math:`(N)`
             - Output: :math:`(N)`, :math:`(T)`, :math:`(T)`
 
             | where
@@ -1909,6 +1965,16 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
                 instance_ids, _, _ = algorithm(
                     xyz, intensities, stem_positions=known_stem_positions, stem_diameters=known_stem_diameters
                 )
+
+        If semantic segmentation labels are available, they can be used to skip the terrain classification and to
+        restrict the stem detection and region growing to stem / tree points::
+
+                algorithm = TreeXAlgorithm(terrain_class_id=0, stem_class_id=1, tree_class_ids=[1, 2])
+                classification = point_cloud["classification"].to_numpy()
+
+                instance_ids, stem_positions, stem_diameters = algorithm(
+                    xyz, intensities, classification=classification
+                )
         """
 
         self._random_generator = np.random.default_rng(seed=self._random_seed)
@@ -1928,29 +1994,53 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
             if stem_diameters.ndim != 1 or len(stem_diameters) != len(stem_positions):
                 raise ValueError("stem_diameters must have shape (S,) and the same length as stem_positions.")
 
+        if classification is not None:
+            classification = np.asarray(classification)
+            if len(classification) != len(xyz):
+                raise ValueError("xyz and classification must have the same length.")
+        elif self._terrain_class_id is not None or self._stem_class_id is not None or self._tree_class_ids is not None:
+            raise ValueError(
+                "classification must be provided if terrain_class_id, stem_class_id, or tree_class_ids is set."
+            )
+
+        tree_mask: Optional[BoolArray] = None
+        if classification is not None and self._tree_class_ids is not None:
+            tree_mask = np.isin(classification, self._tree_class_ids)
+
         with Profiler("Construction of digital terrain model", self._performance_tracker):
             with Profiler("Terrain classification", self._performance_tracker):
-                self._logger.info("Detect terrain points...")
-                terrain_classification = cloth_simulation_filtering(
-                    xyz,
-                    classification_threshold=self._csf_terrain_classification_threshold,
-                    resolution=self._csf_resolution,
-                    rigidness=self._csf_rigidness,
-                    correct_steep_slope=self._csf_correct_steep_slope,
-                    iterations=self._csf_iterations,
-                )
+                if classification is not None and self._terrain_class_id is not None:
+                    self._logger.info("Using provided terrain classification, skipping CSF...")
+                    terrain_mask = classification == self._terrain_class_id
+                    if not terrain_mask.any():
+                        raise ValueError(
+                            f"classification does not contain any points of class {self._terrain_class_id}."
+                        )
+                else:
+                    self._logger.info("Detect terrain points...")
+                    terrain_mask = (
+                        cloth_simulation_filtering(
+                            xyz,
+                            classification_threshold=self._csf_terrain_classification_threshold,
+                            resolution=self._csf_resolution,
+                            rigidness=self._csf_rigidness,
+                            correct_steep_slope=self._csf_correct_steep_slope,
+                            iterations=self._csf_iterations,
+                        )
+                        == 0
+                    )
 
             with Profiler("DTM rasterization", self._performance_tracker):
                 self._logger.info("Construct rasterized digital terrain model...")
                 dtm, dtm_offset = create_digital_terrain_model(
-                    xyz[terrain_classification == 0],
+                    xyz[terrain_mask],
                     grid_resolution=self._dtm_resolution,
                     k=self._dtm_k,
                     p=self._dtm_power,
                     voxel_size=self._dtm_voxel_size,
                     num_workers=self._num_workers,
                 )
-                del terrain_classification
+                del terrain_mask
 
                 if self._visualization_folder is not None and point_cloud_id is not None:
                     self.export_dtm(dtm, dtm_offset, point_cloud_id, crs=crs)
@@ -1969,12 +2059,16 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
                 cluster_labels_full = np.full(len(xyz), fill_value=-1, dtype=np.int64)
             else:
                 self._logger.info("Detect stems...")
-                stem_layer_filter = np.flatnonzero(
-                    np.logical_and(
-                        dists_to_dtm >= self._stem_search_min_z,
-                        dists_to_dtm < self._stem_search_max_z,
-                    )
+                stem_layer_mask = np.logical_and(
+                    dists_to_dtm >= self._stem_search_min_z,
+                    dists_to_dtm < self._stem_search_max_z,
                 )
+                if tree_mask is not None:
+                    stem_layer_mask = np.logical_and(stem_layer_mask, tree_mask)
+                if classification is not None and self._stem_class_id is not None:
+                    stem_layer_mask = np.logical_and(stem_layer_mask, classification == self._stem_class_id)
+                stem_layer_filter = np.flatnonzero(stem_layer_mask)
+                del stem_layer_mask
                 stem_layer_xyz = xyz[stem_layer_filter]
 
                 if self._visualization_folder is not None and point_cloud_id is not None:
@@ -1986,23 +2080,28 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
                         crs=crs,
                     )
 
-                stem_positions, stem_diameters, cluster_labels = self.detect_stems(
-                    stem_layer_xyz,
-                    dtm,
-                    dtm_offset,
-                    intensities=intensities[stem_layer_filter] if intensities is not None else None,
-                    point_cloud_id=point_cloud_id,
-                    crs=crs,
-                )
                 cluster_labels_full = np.full(len(xyz), fill_value=-1, dtype=np.int64)
-                cluster_labels_full[stem_layer_filter] = cluster_labels
+                if len(stem_layer_xyz) == 0:
+                    self._logger.info("The stem layer does not contain any points.")
+                    stem_positions = np.empty((0, 2), dtype=xyz.dtype)
+                    stem_diameters = np.empty(0, dtype=xyz.dtype)
+                else:
+                    stem_positions, stem_diameters, cluster_labels = self.detect_stems(
+                        stem_layer_xyz,
+                        dtm,
+                        dtm_offset,
+                        intensities=intensities[stem_layer_filter] if intensities is not None else None,
+                        point_cloud_id=point_cloud_id,
+                        crs=crs,
+                    )
+                    cluster_labels_full[stem_layer_filter] = cluster_labels
+                    del cluster_labels
                 del stem_layer_filter
                 del stem_layer_xyz
-                del cluster_labels
             del dtm
             del dtm_offset
 
-        if len(stem_positions) == 0:
+        if len(stem_positions) == 0 or (tree_mask is not None and not tree_mask.any()):
             return (
                 np.full(len(xyz), fill_value=self._invalid_tree_id, dtype=xyz.dtype),
                 stem_positions,
@@ -2011,14 +2110,28 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
 
         with Profiler("Segmentation of entire trees (region growing)", self._performance_tracker):
             self._logger.info("Segment tree crowns...")
-            instance_ids = self.segment_crowns(
-                xyz,
-                dists_to_dtm,
-                is_tree=dists_to_dtm >= self._csf_tree_classification_threshold,
-                stem_positions=stem_positions,
-                stem_diameters=stem_diameters,
-                stem_labels=cluster_labels_full,
-            )
+            if tree_mask is None:
+                instance_ids = self.segment_crowns(
+                    xyz,
+                    dists_to_dtm,
+                    is_tree=dists_to_dtm >= self._csf_tree_classification_threshold,
+                    stem_positions=stem_positions,
+                    stem_diameters=stem_diameters,
+                    stem_labels=cluster_labels_full,
+                )
+            else:
+                # all remaining points are tree points according to the provided classification, so the height-based
+                # tree classification is not needed
+                num_tree_points = int(tree_mask.sum())
+                instance_ids = np.full(len(xyz), fill_value=self._invalid_tree_id, dtype=np.int64)
+                instance_ids[tree_mask] = self.segment_crowns(
+                    xyz[tree_mask],
+                    dists_to_dtm[tree_mask],
+                    is_tree=np.ones(num_tree_points, dtype=bool),
+                    stem_positions=stem_positions,
+                    stem_diameters=stem_diameters,
+                    stem_labels=cluster_labels_full[tree_mask],
+                )
 
         self._logger.info("Finished segmentation.")
 

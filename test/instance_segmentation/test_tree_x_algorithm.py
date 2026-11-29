@@ -1151,22 +1151,39 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
             algorithm(xyz, classification=np.zeros(11, dtype=np.int64))
 
     @pytest.mark.parametrize(
-        "class_settings", [{"terrain_class_id": 0}, {"stem_class_id": 2}, {"tree_class_ids": [1, 2]}]
+        "class_settings",
+        [
+            {"terrain_class_id": 0},
+            {"stem_class_id": 2},
+            {"tree_class_ids": [1, 2]},
+            {"terrain_class_id": 0, "stem_class_id": 2, "tree_class_ids": [1, 2]},
+        ],
     )
     def test_full_algorithm_class_ids_without_classification(self, class_settings: Dict[str, Any]):
-        algorithm = TreeXAlgorithm(**class_settings)
+        xyz, _, _, _, _ = generate_tree_point_cloud(np.float64, "C", generate_intensities=False)
 
-        xyz = np.zeros((10, 3), dtype=np.float64)
+        settings = {
+            "stem_search_dbscan_2d_eps": 0.05,
+            "stem_search_dbscan_3d_eps": 0.25,
+            "stem_search_dbscan_3d_min_points": 5,
+            "tree_seg_cum_search_dist_include_terrain": 2,
+        }
 
-        with pytest.raises(ValueError):
-            algorithm(xyz)
+        # without classification, the class IDs should be ignored and the result should be the same as without
+        # class IDs
+        expected_instance_ids, expected_stem_positions, expected_stem_diameters = TreeXAlgorithm(**settings)(xyz)
+        instance_ids, stem_positions, stem_diameters = TreeXAlgorithm(**settings, **class_settings)(xyz)
+
+        np.testing.assert_array_equal(expected_instance_ids, instance_ids)
+        np.testing.assert_array_equal(expected_stem_positions, stem_positions)
+        np.testing.assert_array_equal(expected_stem_diameters, stem_diameters)
 
     def test_full_algorithm_no_terrain_class_points(self):
         algorithm = TreeXAlgorithm(terrain_class_id=0)
 
         xyz = np.zeros((10, 3), dtype=np.float64)
 
-        with pytest.raises(ValueError):
+        with pytest.raises(RuntimeError):
             algorithm(xyz, classification=np.ones(10, dtype=np.int64))
 
     @pytest.mark.parametrize(

@@ -68,8 +68,8 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
 
     If semantic segmentation labels are available for the input point cloud, they can be passed to the algorithm via
     the :code:`classification` parameter of :code:`__call__`. The following constructor parameters control how these
-    labels are used. They only take effect if :code:`classification` is provided, and :code:`classification` must be
-    provided if any of them is set.
+    labels are used. They only take effect if :code:`classification` is provided. If :code:`classification` is not
+    provided, they are ignored.
 
     Parameters:
         terrain_class_id: Class ID that designates terrain points. If set, the terrain classification using the CSF
@@ -402,7 +402,6 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
         num_workers: Optional[int] = -1,
         visualization_folder: Optional[Union[str, Path]] = None,
         random_seed: int = 0,
-        # semantic classification parameters
         terrain_class_id: Optional[int] = None,
         stem_class_id: Optional[int] = None,
         tree_class_ids: Optional[Sequence[int]] = None,
@@ -1928,9 +1927,7 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
                 :code:`stem_positions` does not have shape :math:`(S, 2)`.
             ValueError: If :code:`classification` is not :code:`None` and :code:`xyz` and :code:`classification` have
                 different lengths.
-            ValueError: If any of the constructor parameters :code:`terrain_class_id`, :code:`stem_class_id`, or
-                :code:`tree_class_ids` is set but :code:`classification` is :code:`None`.
-            ValueError: If :code:`terrain_class_id` is set but :code:`classification` does not contain any point of
+            RuntimeError: If :code:`terrain_class_id` is set but :code:`classification` does not contain any point of
                 that class.
 
         Shape:
@@ -1999,9 +1996,7 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
             if len(classification) != len(xyz):
                 raise ValueError("xyz and classification must have the same length.")
         elif self._terrain_class_id is not None or self._stem_class_id is not None or self._tree_class_ids is not None:
-            raise ValueError(
-                "classification must be provided if terrain_class_id, stem_class_id, or tree_class_ids is set."
-            )
+            self._logger.info("No classification provided, class IDs are ignored.")
 
         tree_mask: Optional[BoolArray] = None
         if classification is not None and self._tree_class_ids is not None:
@@ -2013,7 +2008,7 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
                     self._logger.info("Using provided terrain classification, skipping CSF...")
                     terrain_mask = classification == self._terrain_class_id
                     if not terrain_mask.any():
-                        raise ValueError(
+                        raise RuntimeError(
                             f"classification does not contain any points of class {self._terrain_class_id}."
                         )
                 else:
@@ -2120,8 +2115,6 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
                     stem_labels=cluster_labels_full,
                 )
             else:
-                # all remaining points are tree points according to the provided classification, so the height-based
-                # tree classification is not needed
                 num_tree_points = int(tree_mask.sum())
                 instance_ids = np.full(len(xyz), fill_value=self._invalid_tree_id, dtype=np.int64)
                 instance_ids[tree_mask] = self.segment_crowns(

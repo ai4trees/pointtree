@@ -2004,7 +2004,7 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
 
         if len(stem_positions) == 0:
             return (
-                np.full(len(xyz), fill_value=self._invalid_tree_id, dtype=xyz.dtype),
+                np.full(len(xyz), fill_value=self._invalid_tree_id, dtype=np.int64),
                 stem_positions,
                 stem_diameters,
             )

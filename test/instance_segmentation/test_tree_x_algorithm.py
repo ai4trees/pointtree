@@ -1003,6 +1003,7 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
         assert stem_positions.dtype == scalar_type
         assert stem_diameters.dtype == scalar_type
         assert len(xyz) == len(instance_ids)
+        assert instance_ids.dtype == np.int64
         assert (instance_ids == -1).all()
 
     def test_full_algorithm_invalid_inputs(self):

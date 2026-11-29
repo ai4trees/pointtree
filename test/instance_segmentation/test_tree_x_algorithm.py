@@ -34,6 +34,28 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
         yield cache_dir
         shutil.rmtree(cache_dir)
 
+    @staticmethod
+    def compute_tree_heights(xyz: npt.NDArray, instance_ids: npt.NDArray[np.int64]) -> npt.NDArray[np.float64]:
+        """
+        Computes the height of each tree instance.
+
+        Args:
+            xyz: Point coordinates.
+            instance_ids: Instance ID of each point. Points not belonging to any instance must have the ID :code:`-1`.
+                The instance IDs are expected to be consecutive and to start with zero.
+
+        Returns:
+            Height of each tree instance.
+        """
+
+        unique_instance_ids = np.unique(instance_ids)
+        unique_instance_ids = unique_instance_ids[unique_instance_ids != -1]
+        tree_heights = np.empty(len(unique_instance_ids), dtype=np.float64)
+        for instance_id in unique_instance_ids:
+            instance_points = xyz[instance_ids == instance_id]
+            tree_heights[instance_id] = instance_points[:, 2].max() - instance_points[:, 2].min()
+        return tree_heights
+
     def generate_layer_circles_and_ellipses(  # pylint: disable=too-many-locals
         self, add_noise_points: bool, variance: float
     ) -> Tuple[
@@ -909,9 +931,8 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
         cache_dir,
     ):  # pylint: disable=too-many-locals, too-many-statements
 
-        xyz, intensities, expected_stem_positions, expected_stem_diameters, expected_tree_heights = (
-            generate_tree_point_cloud(scalar_type, storage_layout, generate_intensities=use_intensities)
-        )
+        point_cloud = generate_tree_point_cloud(scalar_type, storage_layout, generate_intensities=use_intensities)
+        xyz = point_cloud.xyz
 
         visualization_folder = None
         point_cloud_id = None
@@ -931,56 +952,41 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
         )
 
         instance_ids, stem_positions, stem_diameters = algorithm(
-            xyz, intensities=intensities, point_cloud_id=point_cloud_id
+            xyz, intensities=point_cloud.intensities, point_cloud_id=point_cloud_id
         )
 
         assert stem_positions.dtype == scalar_type
         assert stem_diameters.dtype == scalar_type
-
-        tree_heights = np.empty(len(np.unique(instance_ids)) - 1, dtype=np.float64)
-        for instance_id in np.unique(instance_ids):
-            instance_points = xyz[instance_ids == instance_id]
-            if len(instance_points) > 0:
-                tree_heights[instance_id] = instance_points[:, 2].max() - instance_points[:, 2].min()
-
         assert len(xyz) == len(instance_ids)
 
-        if use_intensities:
-            assert len(np.unique(instance_ids)) == 2
-            np.testing.assert_almost_equal(expected_stem_positions[1:], stem_positions, decimal=2)
-            np.testing.assert_almost_equal(expected_stem_diameters[1:], stem_diameters, decimal=2)
-            np.testing.assert_almost_equal(expected_tree_heights[1:], tree_heights, decimal=2)
-        else:
-            assert len(np.unique(instance_ids)) == 3
-            np.testing.assert_almost_equal(expected_stem_positions, stem_positions, decimal=2)
-            np.testing.assert_almost_equal(expected_stem_diameters, stem_diameters, decimal=2)
-            np.testing.assert_almost_equal(expected_tree_heights, tree_heights, decimal=2)
+        tree_heights = self.compute_tree_heights(xyz, instance_ids)
+
+        # with intensities, the first tree is filtered out because its intensity is below the threshold
+        expected_trees = slice(1, None) if use_intensities else slice(None)
+        assert len(np.unique(instance_ids)) == len(point_cloud.stem_positions[expected_trees]) + 1
+        np.testing.assert_almost_equal(point_cloud.stem_positions[expected_trees], stem_positions, decimal=2)
+        np.testing.assert_almost_equal(point_cloud.stem_diameters[expected_trees], stem_diameters, decimal=2)
+        np.testing.assert_almost_equal(point_cloud.tree_heights[expected_trees], tree_heights, decimal=2)
 
     @pytest.mark.parametrize("scalar_type", [np.float32, np.float64])
     def test_full_algorithm_with_known_stems(self, scalar_type: np.dtype):
-        xyz, _, expected_stem_positions, expected_stem_diameters, expected_tree_heights = generate_tree_point_cloud(
-            scalar_type, "C", generate_intensities=False
-        )
+        point_cloud = generate_tree_point_cloud(scalar_type, "C", generate_intensities=False)
+        xyz = point_cloud.xyz
 
         algorithm = TreeXAlgorithm(tree_seg_cum_search_dist_include_terrain=2)
 
         instance_ids, stem_positions, stem_diameters = algorithm(
-            xyz, stem_positions=expected_stem_positions, stem_diameters=expected_stem_diameters
+            xyz, stem_positions=point_cloud.stem_positions, stem_diameters=point_cloud.stem_diameters
         )
 
-        np.testing.assert_array_equal(expected_stem_positions.astype(scalar_type), stem_positions)
-        np.testing.assert_array_equal(expected_stem_diameters.astype(scalar_type), stem_diameters)
+        np.testing.assert_array_equal(point_cloud.stem_positions.astype(scalar_type), stem_positions)
+        np.testing.assert_array_equal(point_cloud.stem_diameters.astype(scalar_type), stem_diameters)
 
         assert len(xyz) == len(instance_ids)
-
-        tree_heights = np.empty(len(np.unique(instance_ids)) - 1, dtype=np.float64)
-        for instance_id in np.unique(instance_ids):
-            instance_points = xyz[instance_ids == instance_id]
-            if len(instance_points) > 0:
-                tree_heights[instance_id] = instance_points[:, 2].max() - instance_points[:, 2].min()
-
         assert len(np.unique(instance_ids)) == 3
-        np.testing.assert_almost_equal(expected_tree_heights, tree_heights, decimal=2)
+        np.testing.assert_almost_equal(
+            point_cloud.tree_heights, self.compute_tree_heights(xyz, instance_ids), decimal=2
+        )
 
     @pytest.mark.parametrize("stem_search_refined_circle_fitting", [True, False])
     @pytest.mark.parametrize("scalar_type", [np.float32, np.float64])
@@ -990,7 +996,7 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
         scalar_type: np.dtype,
     ):
 
-        xyz, _, _, _, _ = generate_tree_point_cloud(scalar_type, "C", generate_intensities=False)
+        xyz = generate_tree_point_cloud(scalar_type, "C", generate_intensities=False).xyz
 
         algorithm = TreeXAlgorithm(
             stem_search_min_cluster_points=10000,
@@ -1005,6 +1011,163 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
         assert len(xyz) == len(instance_ids)
         assert instance_ids.dtype == np.int64
         assert (instance_ids == -1).all()
+
+    @pytest.mark.parametrize(
+        "class_settings",
+        [
+            {"terrain_class_id": 0},
+            {"stem_class_id": 2},
+            {"tree_class_ids": [1, 2]},
+            {"tree_class_ids": [1], "stem_class_id": 2},
+            {"terrain_class_id": 0, "stem_class_id": 2, "tree_class_ids": [1, 2]},
+        ],
+    )
+    @pytest.mark.parametrize("scalar_type", [np.float32, np.float64])
+    def test_full_algorithm_with_classification(
+        self, class_settings: Dict[str, Any], scalar_type: np.dtype, monkeypatch
+    ):
+        point_cloud = generate_tree_point_cloud(scalar_type, "C", generate_intensities=False)
+        xyz = point_cloud.xyz
+        classification = point_cloud.classification
+
+        if "terrain_class_id" in class_settings:
+
+            def raise_csf_called(*args, **kwargs):
+                raise AssertionError("CSF should be skipped if terrain_class_id is set.")
+
+            monkeypatch.setattr(
+                "pointtree.instance_segmentation._tree_x_algorithm.cloth_simulation_filtering", raise_csf_called
+            )
+
+        algorithm = TreeXAlgorithm(
+            stem_search_dbscan_2d_eps=0.05,
+            stem_search_dbscan_3d_eps=0.25,
+            stem_search_dbscan_3d_min_points=5,
+            tree_seg_cum_search_dist_include_terrain=2,
+            **class_settings,
+        )
+
+        instance_ids, stem_positions, stem_diameters = algorithm(xyz, classification=classification)
+
+        assert len(xyz) == len(instance_ids)
+        assert len(np.unique(instance_ids)) == 3
+        np.testing.assert_almost_equal(point_cloud.stem_positions, stem_positions, decimal=2)
+        np.testing.assert_almost_equal(point_cloud.stem_diameters, stem_diameters, decimal=2)
+        np.testing.assert_almost_equal(
+            point_cloud.tree_heights, self.compute_tree_heights(xyz, instance_ids), decimal=2
+        )
+
+        if "tree_class_ids" in class_settings:
+            for tree_idx, (start, end) in enumerate(zip(point_cloud.instance_starts, point_cloud.instance_ends)):
+                assert (instance_ids[start:end] == tree_idx).all()
+            assert (instance_ids[classification == 0] == -1).all()
+
+    def test_full_algorithm_stem_class_excludes_non_stem_points(self):
+        point_cloud = generate_tree_point_cloud(np.float64, "C", generate_intensities=False)
+        classification = point_cloud.classification
+        # label the trunk of the first tree as crown so that it is not considered in the stem detection
+        tree_1_classification = classification[point_cloud.instance_starts[0] : point_cloud.instance_ends[0]]
+        tree_1_classification[tree_1_classification == 2] = 1
+
+        algorithm = TreeXAlgorithm(
+            stem_search_dbscan_2d_eps=0.05,
+            stem_search_dbscan_3d_eps=0.25,
+            stem_search_dbscan_3d_min_points=5,
+            tree_seg_cum_search_dist_include_terrain=2,
+            stem_class_id=2,
+        )
+
+        _, stem_positions, stem_diameters = algorithm(point_cloud.xyz, classification=classification)
+
+        np.testing.assert_almost_equal(point_cloud.stem_positions[1:], stem_positions, decimal=2)
+        np.testing.assert_almost_equal(point_cloud.stem_diameters[1:], stem_diameters, decimal=2)
+
+    def test_full_algorithm_tree_classes_exclude_non_tree_points(self):
+        point_cloud = generate_tree_point_cloud(np.float64, "C", generate_intensities=False)
+        classification = point_cloud.classification
+        # assign the second tree to a non-tree class
+        tree_2 = slice(point_cloud.instance_starts[1], point_cloud.instance_ends[1])
+        classification[tree_2] = 3
+
+        algorithm = TreeXAlgorithm(
+            stem_search_dbscan_2d_eps=0.05,
+            stem_search_dbscan_3d_eps=0.25,
+            stem_search_dbscan_3d_min_points=5,
+            tree_seg_cum_search_dist_include_terrain=2,
+            tree_class_ids=[1, 2],
+        )
+
+        instance_ids, stem_positions, stem_diameters = algorithm(point_cloud.xyz, classification=classification)
+
+        np.testing.assert_almost_equal(point_cloud.stem_positions[:1], stem_positions, decimal=2)
+        np.testing.assert_almost_equal(point_cloud.stem_diameters[:1], stem_diameters, decimal=2)
+        assert (instance_ids[tree_2] == -1).all()
+        assert (instance_ids[classification == 0] == -1).all()
+
+    @pytest.mark.parametrize(
+        "class_settings",
+        [
+            {"terrain_class_id": 0},
+            {"stem_class_id": 2},
+            {"tree_class_ids": [1, 2]},
+            {"terrain_class_id": 0, "stem_class_id": 2, "tree_class_ids": [1, 2]},
+        ],
+    )
+    def test_full_algorithm_class_ids_without_classification(self, class_settings: Dict[str, Any]):
+        xyz = generate_tree_point_cloud(np.float64, "C", generate_intensities=False).xyz
+
+        settings: Dict[str, Any] = {
+            "stem_search_dbscan_2d_eps": 0.05,
+            "stem_search_dbscan_3d_eps": 0.25,
+            "stem_search_dbscan_3d_min_points": 5,
+            "tree_seg_cum_search_dist_include_terrain": 2,
+        }
+
+        # without classification, the class IDs should be ignored and the result should be the same as without
+        # class IDs
+        expected_instance_ids, expected_stem_positions, expected_stem_diameters = TreeXAlgorithm(**settings)(xyz)
+        instance_ids, stem_positions, stem_diameters = TreeXAlgorithm(**settings, **class_settings)(xyz)
+
+        np.testing.assert_array_equal(expected_instance_ids, instance_ids)
+        np.testing.assert_array_equal(expected_stem_positions, stem_positions)
+        np.testing.assert_array_equal(expected_stem_diameters, stem_diameters)
+
+    def test_full_algorithm_no_stem_class_points(self):
+        point_cloud = generate_tree_point_cloud(np.float64, "C", generate_intensities=False)
+
+        algorithm = TreeXAlgorithm(stem_class_id=5)
+
+        instance_ids, stem_positions, stem_diameters = algorithm(
+            point_cloud.xyz, classification=point_cloud.classification
+        )
+
+        assert len(stem_positions) == 0
+        assert len(stem_diameters) == 0
+        assert (instance_ids == -1).all()
+
+    def test_full_algorithm_classification_length_mismatch(self):
+        algorithm = TreeXAlgorithm(terrain_class_id=0)
+
+        xyz = np.zeros((10, 3), dtype=np.float64)
+
+        with pytest.raises(ValueError):
+            algorithm(xyz, classification=np.zeros(11, dtype=np.int64))
+
+    def test_full_algorithm_no_terrain_class_points(self):
+        algorithm = TreeXAlgorithm(terrain_class_id=0)
+
+        xyz = np.zeros((10, 3), dtype=np.float64)
+
+        with pytest.raises(RuntimeError):
+            algorithm(xyz, classification=np.ones(10, dtype=np.int64))
+
+    @pytest.mark.parametrize(
+        "class_settings",
+        [{"terrain_class_id": 0, "stem_class_id": 0}, {"terrain_class_id": 0, "tree_class_ids": [0, 1]}],
+    )
+    def test_invalid_class_ids(self, class_settings: Dict[str, Any]):
+        with pytest.raises(ValueError):
+            TreeXAlgorithm(**class_settings)
 
     def test_full_algorithm_invalid_inputs(self):
         algorithm = TreeXAlgorithm()

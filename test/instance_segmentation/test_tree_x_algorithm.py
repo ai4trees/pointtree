@@ -1130,26 +1130,6 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
         assert (instance_ids[start_tree_2:] == -1).all()
         assert (instance_ids[classification == 0] == -1).all()
 
-    def test_full_algorithm_no_stem_class_points(self):
-        xyz, _, _, _, _ = generate_tree_point_cloud(np.float64, "C", generate_intensities=False)
-        classification = self.generate_classification(xyz, ground=0, crown=1, trunk=2)
-
-        algorithm = TreeXAlgorithm(stem_class_id=5)
-
-        instance_ids, stem_positions, stem_diameters = algorithm(xyz, classification=classification)
-
-        assert len(stem_positions) == 0
-        assert len(stem_diameters) == 0
-        assert (instance_ids == -1).all()
-
-    def test_full_algorithm_classification_length_mismatch(self):
-        algorithm = TreeXAlgorithm(terrain_class_id=0)
-
-        xyz = np.zeros((10, 3), dtype=np.float64)
-
-        with pytest.raises(ValueError):
-            algorithm(xyz, classification=np.zeros(11, dtype=np.int64))
-
     @pytest.mark.parametrize(
         "class_settings",
         [
@@ -1177,6 +1157,26 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
         np.testing.assert_array_equal(expected_instance_ids, instance_ids)
         np.testing.assert_array_equal(expected_stem_positions, stem_positions)
         np.testing.assert_array_equal(expected_stem_diameters, stem_diameters)
+
+    def test_full_algorithm_no_stem_class_points(self):
+        xyz, _, _, _, _ = generate_tree_point_cloud(np.float64, "C", generate_intensities=False)
+        classification = self.generate_classification(xyz, ground=0, crown=1, trunk=2)
+
+        algorithm = TreeXAlgorithm(stem_class_id=5)
+
+        instance_ids, stem_positions, stem_diameters = algorithm(xyz, classification=classification)
+
+        assert len(stem_positions) == 0
+        assert len(stem_diameters) == 0
+        assert (instance_ids == -1).all()
+
+    def test_full_algorithm_classification_length_mismatch(self):
+        algorithm = TreeXAlgorithm(terrain_class_id=0)
+
+        xyz = np.zeros((10, 3), dtype=np.float64)
+
+        with pytest.raises(ValueError):
+            algorithm(xyz, classification=np.zeros(11, dtype=np.int64))
 
     def test_full_algorithm_no_terrain_class_points(self):
         algorithm = TreeXAlgorithm(terrain_class_id=0)

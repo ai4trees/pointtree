@@ -25,7 +25,7 @@ class TestTreeXPresets:  # pylint: disable=too-few-public-methods
     def test_full_algorithm_no_trees_detected(self, preset: Any):
         assert len(preset) > 0
 
-        xyz, _, _, _, _ = generate_tree_point_cloud(np.float64, "C", generate_intensities=False)
+        xyz = generate_tree_point_cloud(np.float64, "C", generate_intensities=False).xyz
 
         algorithm = TreeXAlgorithm(**preset)
 

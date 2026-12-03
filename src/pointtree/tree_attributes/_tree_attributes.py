@@ -61,6 +61,7 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
     leaf_class_ids: Optional[List[int]] = None,
     attribute_kwargs: Optional[Dict[str, Dict[str, Any]]] = None,
     allometric_model: Optional[StemDiameterAllometricModel] = None,
+    ground_height_quantile: Optional[float] = 0.025,
 ) -> Dict[str, Any]:
     """
     Computes attributes for a single tree.
@@ -73,8 +74,8 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
             to compute the stem, branch, and crown attributes, respectively. If :code:`None`, all points of
             :code:`tree_xyz` are used for every attribute.
         ground_height: Height of the ground surface underneath the tree, used to compute the tree height, crown
-            base height, and under branch height. If :code:`None`, the minimum z-coordinate of :code:`tree_xyz` is
-            used instead.
+            base height, under branch height, and stem diameter. If :code:`None`, the ground height is estimated from
+            :code:`tree_xyz` (see :code:`ground_height_quantile`).
         stem_class_ids: Class IDs that identify stem points in :code:`classification`.
         branch_class_ids: Class IDs that identify branch points in :code:`classification`.
         leaf_class_ids: Class IDs that identify leaf points in :code:`classification`.
@@ -89,6 +90,10 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
             and the diameter at that height cannot be estimated using the circle / ellipse fitting approach (see
             :code:`stem_diameter`). Diameters at other target heights are not affected. If :code:`None`, no
             fallback is used and the stem diameter remains :code:`NaN` in that case.
+        ground_height_quantile: Quantile of the z-coordinates of :code:`tree_xyz` that is used as the ground height
+            if :code:`ground_height` is :code:`None`. Using a small quantile instead of the minimum z-coordinate makes
+            the estimated ground height more robust to outlier points below the tree. Must be in :math:`[0, 1]`. If
+            :code:`None`, the minimum z-coordinate of :code:`tree_xyz` is used.
 
     Returns:
         Dictionary containing the computed attributes. Depending on the requested :code:`attributes`, it contains
@@ -121,7 +126,13 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
         - :code:`"tree_points"`: Number of points of the tree.
         - :code:`"stem_points"`, :code:`"branch_points"`, :code:`"crown_points"`: Number of stem, branch, and crown
           points. :code:`NaN` if :code:`classification` or the respective class IDs are not provided.
+
+    Raises:
+        ValueError: If :code:`ground_height_quantile` is not in :math:`[0, 1]`.
     """
+
+    if ground_height_quantile is not None and not 0.0 <= ground_height_quantile <= 1.0:
+        raise ValueError(f"ground_height_quantile must be in [0, 1], but got {ground_height_quantile}.")
 
     tree_attributes_dict: Dict[str, Any] = {}
     attribute_kwargs = attribute_kwargs if attribute_kwargs is not None else {}
@@ -136,7 +147,11 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
     if classification is not None and leaf_class_ids is not None:
         crown_xyz = tree_xyz[np.isin(classification, leaf_class_ids)]
 
-    ground_height = ground_height if ground_height is not None else float(tree_xyz[:, 2].min())
+    if ground_height is None:
+        if ground_height_quantile is None:
+            ground_height = float(tree_xyz[:, 2].min())
+        else:
+            ground_height = float(np.quantile(tree_xyz[:, 2], ground_height_quantile))
 
     if attributes is None or "tree_points" in attributes:
         tree_attributes_dict["tree_points"] = len(tree_xyz)
@@ -375,29 +390,49 @@ def crown_width(crown_xyz: npt.NDArray) -> float:
     return (crown_xyz[:, :2].max(axis=0) - crown_xyz[:, :2].min(axis=0)).max()
 
 
-def tree_height(xyz: npt.NDArray, ground_height: Optional[float] = None) -> float:
+def tree_height(
+    xyz: npt.NDArray,
+    ground_height: Optional[float] = None,
+    outlier_quantile: Optional[float] = 0.025,
+) -> float:
     """
-    Computes the tree height.
+    Computes the tree height as the difference between the highest and the lowest point of the tree. To make the tree
+    height more robust to outlier points above or below the tree, the highest and lowest point are by default
+    determined using quantiles of the z-coordinates instead of the maximum and minimum z-coordinate.
 
     Args:
         xyz: Coordinates of all points belonging to the tree.
         ground_height: Height of the ground surface underneath the tree. If provided, the tree height is computed
-            as the difference between the maximum z-coordinate of :code:`xyz` and the smaller of
-            :code:`ground_height` and the minimum z-coordinate of :code:`xyz`. If :code:`None`, the tree height is
-            computed as the difference between the maximum and minimum z-coordinate of :code:`xyz`.
+            as the difference between the highest point of the tree and the smaller of :code:`ground_height` and
+            the lowest point of the tree. If :code:`None`, the tree height is computed as the difference between the
+            highest and the lowest point of the tree.
+        outlier_quantile: The :code:`outlier_quantile` and the :code:`1 - outlier_quantile` quantile of the
+            z-coordinates of :code:`xyz` are used as the height of the lowest and the highest point of the tree,
+            respectively. Must be in :math:`[0, 0.5]`. If :code:`None`, the minimum and maximum z-coordinate of
+            :code:`xyz` are used instead.
 
     Returns:
         Tree height. :code:`0.0` if :code:`xyz` is empty.
+
+    Raises:
+        ValueError: If :code:`outlier_quantile` is not in :math:`[0, 0.5]`.
     """
+
+    if outlier_quantile is not None and not 0.0 <= outlier_quantile <= 0.5:
+        raise ValueError(f"outlier_quantile must be in [0, 0.5], but got {outlier_quantile}.")
 
     if len(xyz) == 0:
         return 0.0
 
-    min_z = xyz[:, 2].min()
+    z = xyz[:, 2]
+    if outlier_quantile is None:
+        min_z, max_z = float(z.min()), float(z.max())
+    else:
+        min_z, max_z = (float(q) for q in np.quantile(z, [outlier_quantile, 1.0 - outlier_quantile]))
     if ground_height is not None:
         min_z = min(min_z, ground_height)
 
-    return float(xyz[:, 2].max() - min_z)
+    return max_z - min_z
 
 
 def tree_position(stem_xyz: npt.NDArray, tree_xyz: npt.NDArray) -> Tuple[float, float]:

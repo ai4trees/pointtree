@@ -8,6 +8,8 @@ from typing import Optional, Tuple
 import numpy as np
 import numpy.typing as npt
 
+from pointtree.type_aliases import BoolArray, FloatArray
+
 
 @dataclass
 class StemDiameterAllometricModel:
@@ -24,7 +26,8 @@ class StemDiameterAllometricModel:
     where :math:`H` is the tree height and :math:`CD` is the crown width. The parameters :math:`a` and :math:`b`
     are learned by :code:`fit` and :math:`CF` is a correction factor that removes the bias introduced by
     back-transforming the log-log regression used to fit :math:`a` and :math:`b` to linear space (see :code:`fit`
-    for details).
+    for details). Alternatively, :code:`jucker_2017` provides a model with the published global parameters of Jucker
+    et al. (2017), which does not need to be fitted.
 
     Args:
         num_bins: Number of stem diameter bins of equal width in log-space that :code:`fit` uses to compute the
@@ -52,6 +55,38 @@ class StemDiameterAllometricModel:
     log_residual_variance: Optional[float] = None
     """Residual variance of the log-log regression from which :code:`correction_factor` is derived. Set by
     :code:`fit`."""
+
+    @classmethod
+    def jucker_2017(cls) -> "StemDiameterAllometricModel":
+        r"""
+        Creates a model with the global parameters published by `Jucker, Tommaso, et al. "Allometric equations for \
+        integrating remote sensing imagery into forest monitoring programmes." Global Change Biology 23.1 (2017): \
+        177-190. <https://doi.org/10.1111/gcb.13388>`__ (Equation 6):
+
+        .. math::
+            \hat{D} = \exp(0.056^2 / 2) \cdot 0.557 \cdot (H \cdot CD)^{0.809}
+
+        The parameters were fitted to 108,753 trees of 1,492 species from all major forest biomes, covering stem
+        diameters from 1 cm to 293 cm and tree heights from 1.3 m to 72.5 m. Jucker et al. report the stem diameter
+        in centimeters. Here, the scale parameter is converted so that the model expects the tree height and crown
+        width in meters and predicts the stem diameter at breast height (1.3 m above the ground) in meters. On
+        independent validation data, the standard deviation of the log-residuals of individual trees was 0.45, i.e.,
+        individual stem diameters typically deviate from the prediction by a factor of up to about
+        :math:`\exp(0.45) \approx 1.6`. Note that the crown diameter :math:`CD` used by Jucker et al. is the mean
+        crown diameter, while :code:`pointtree.tree_attributes.crown_width` computes the largest extent of the
+        crown along the x- or y-axis, which tends to be slightly larger.
+
+        Returns:
+            Model with the global parameters of Jucker et al. (2017).
+        """
+
+        log_residual_std = 0.056
+        return cls(
+            scale=0.557 / 100,
+            exponent=0.809,
+            correction_factor=float(np.exp(log_residual_std**2 / 2)),
+            log_residual_variance=log_residual_std**2,
+        )
 
     def fit(
         self, tree_heights: npt.NDArray, crown_widths: npt.NDArray, stem_diameters: npt.NDArray
@@ -174,6 +209,80 @@ class StemDiameterAllometricModel:
             prediction = prediction * self.correction_factor
 
         return prediction
+
+    def is_implausible(
+        self,
+        stem_diameters: FloatArray,
+        tree_heights: FloatArray,
+        crown_widths: FloatArray,
+        max_deviation_factor: float = 3.0,
+    ) -> BoolArray:
+        r"""
+        Checks which stem diameters are implausible given the tree height and crown width. A stem diameter
+        :math:`D` is considered implausible if it deviates from the model's prediction :math:`\hat{D}` by more than
+        a factor of :code:`max_deviation_factor` in either direction, i.e., if
+        :math:`|\ln(D / \hat{D})| > \ln(` :code:`max_deviation_factor` :math:`)`. The deviation is measured as a
+        ratio instead of an absolute or percentage difference because the error of allometric models is
+        multiplicative (i.e., it grows with tree size) and because a percentage difference treats overestimates and
+        underestimates asymmetrically. The prediction is computed without the correction factor (see
+        :code:`predict`) so that the check is centered on the median prediction in log-space.
+
+        Args:
+            stem_diameters: Stem diameter at breast height (1.3 m above the ground) of each tree, in the unit that
+                the model predicts.
+            tree_heights: Height of each tree, in the same unit that was used to fit the model.
+            crown_widths: Crown width of each tree, in the same unit that was used to fit the model.
+            max_deviation_factor: Maximum factor by which a stem diameter may be larger or smaller than the
+                predicted stem diameter to be considered plausible. Must be greater than 1. For the global model of
+                Jucker et al. (2017) (see :code:`jucker_2017`), the default of 3 corresponds to about 2.4 times the
+                standard deviation of the log-residuals of individual trees reported for the model's validation
+                data.
+
+        Returns:
+            Boolean mask indicating for each tree whether its stem diameter is implausible. Trees whose stem
+            diameter, tree height, or crown width is :code:`NaN`, infinite, or not positive cannot be checked and
+            are never marked as implausible.
+
+        Raises:
+            ValueError: If :code:`stem_diameters`, :code:`tree_heights`, and :code:`crown_widths` do not have the
+                same length, or if :code:`max_deviation_factor` is not greater than 1.
+            RuntimeError: If the model has not been fitted yet (see :code:`fit`).
+
+        Shape:
+            - :code:`stem_diameters`: :math:`(N)`
+            - :code:`tree_heights`: :math:`(N)`
+            - :code:`crown_widths`: :math:`(N)`
+            - Output: :math:`(N)`
+
+            | where
+            |
+            | :math:`N` = number of trees
+        """
+
+        stem_diameters = np.asarray(stem_diameters, dtype=np.float64)
+        tree_heights = np.asarray(tree_heights, dtype=np.float64)
+        crown_widths = np.asarray(crown_widths, dtype=np.float64)
+
+        if not len(stem_diameters) == len(tree_heights) == len(crown_widths):
+            raise ValueError("stem_diameters, tree_heights, and crown_widths must have the same length.")
+
+        if max_deviation_factor <= 1.0:
+            raise ValueError(f"max_deviation_factor must be greater than 1, but got {max_deviation_factor}.")
+
+        checkable = np.ones(len(stem_diameters), dtype=np.bool_)
+        for values in (stem_diameters, tree_heights, crown_widths):
+            checkable &= np.isfinite(values) & (values > 0)
+
+        predicted_diameters = self.predict(
+            tree_heights[checkable], crown_widths[checkable], apply_correction_factor=False
+        )
+
+        implausible = np.zeros(len(stem_diameters), dtype=np.bool_)
+        implausible[checkable] = np.abs(np.log(stem_diameters[checkable] / predicted_diameters)) > np.log(
+            max_deviation_factor
+        )
+
+        return implausible
 
     @staticmethod
     def _bin_means_by_log_diameter(

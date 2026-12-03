@@ -62,6 +62,8 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
     attribute_kwargs: Optional[Dict[str, Dict[str, Any]]] = None,
     allometric_model: Optional[StemDiameterAllometricModel] = None,
     ground_height_quantile: Optional[float] = 0.025,
+    stem_diameter_filter_allometric_model: Optional[StemDiameterAllometricModel] = None,
+    max_stem_diameter_deviation_factor: float = 3.0,
 ) -> Dict[str, Any]:
     """
     Computes attributes for a single tree.
@@ -94,6 +96,20 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
             if :code:`ground_height` is :code:`None`. Using a small quantile instead of the minimum z-coordinate makes
             the estimated ground height more robust to outlier points below the tree. Must be in :math:`[0, 1]`. If
             :code:`None`, the minimum z-coordinate of :code:`tree_xyz` is used.
+        stem_diameter_filter_allometric_model: Allometric model (see :code:`pointtree.tree_attributes.stem_diameter.\
+            StemDiameterAllometricModel`) used to reject implausible stem diameters, e.g., stem diameters that are
+            far too large for the tree height because the stem points of a young tree were poorly segmented. The
+            stem diameter at breast height (1.3 m above the ground) estimated using the circle / ellipse fitting
+            approach is compared with the model's prediction from the tree height and crown width (see the
+            :code:`filter_allometric_model` argument of :code:`stem_diameter`). If it deviates by more than a factor of
+            :code:`max_stem_diameter_deviation_factor`, the stem diameters at all target heights are set to
+            :code:`NaN`. The check is skipped if the tree height or crown width is not positive. To use a general
+            model from the literature, pass :code:`StemDiameterAllometricModel.jucker_2017()`. If :code:`None`, no
+            stem diameters are rejected.
+        max_stem_diameter_deviation_factor: Maximum factor by which the stem diameter at breast height may be larger
+            or smaller than the prediction of :code:`stem_diameter_filter_allometric_model` to be considered
+            plausible. Must be greater than 1. Only used if :code:`stem_diameter_filter_allometric_model` is not
+            :code:`None`.
 
     Returns:
         Dictionary containing the computed attributes. Depending on the requested :code:`attributes`, it contains
@@ -114,9 +130,10 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
         - :code:`"under_branch_height"`: See :code:`under_branch_height`.
         - :code:`"stem_diameter_<target height>"`: Stem diameter at each target height, where the target height is
           rounded to two decimal places (e.g., :code:`"stem_diameter_1.3"`). :code:`NaN` if the diameter could not
-          be estimated using the circle / ellipse fitting approach (see :code:`stem_diameter`), unless the target
-          height is 1.3 m and an :code:`allometric_model` is provided, in which case the model's prediction is used.
-          Computed if :code:`"stem_diameter"` is requested.
+          be estimated using the circle / ellipse fitting approach (see :code:`stem_diameter`) or was rejected as
+          implausible by :code:`stem_diameter_filter_allometric_model`, unless the target height is 1.3 m and an
+          :code:`allometric_model` is provided, in which case the model's prediction is used. Computed if
+          :code:`"stem_diameter"` is requested.
         - :code:`"stem_diameter_layer_completeness"`: Circumferential completeness indices of the layers that were
           used to estimate the stem diameter (see :code:`stem_diameter`). Computed if :code:`"stem_diameter"` is
           requested.
@@ -128,11 +145,18 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
           points. :code:`NaN` if :code:`classification` or the respective class IDs are not provided.
 
     Raises:
-        ValueError: If :code:`ground_height_quantile` is not in :math:`[0, 1]`.
+        ValueError: If :code:`ground_height_quantile` is not in :math:`[0, 1]`, or if
+            :code:`stem_diameter_filter_allometric_model` is provided and :code:`max_stem_diameter_deviation_factor`
+            is not greater than 1.
     """
 
     if ground_height_quantile is not None and not 0.0 <= ground_height_quantile <= 1.0:
         raise ValueError(f"ground_height_quantile must be in [0, 1], but got {ground_height_quantile}.")
+
+    if stem_diameter_filter_allometric_model is not None and max_stem_diameter_deviation_factor <= 1.0:
+        raise ValueError(
+            f"max_stem_diameter_deviation_factor must be greater than 1, but got {max_stem_diameter_deviation_factor}."
+        )
 
     tree_attributes_dict: Dict[str, Any] = {}
     attribute_kwargs = attribute_kwargs if attribute_kwargs is not None else {}
@@ -212,20 +236,22 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
         target_heights = stem_diameter_kwargs.pop("target_heights", None)
         if target_heights is None:
             target_heights = np.array([1.3])
+        if stem_diameter_filter_allometric_model is not None:
+            stem_diameter_kwargs["filter_allometric_model"] = stem_diameter_filter_allometric_model
+            stem_diameter_kwargs["max_deviation_factor"] = max_stem_diameter_deviation_factor
+            stem_diameter_kwargs["filter_tree_height"], stem_diameter_kwargs["filter_crown_width"] = (
+                _allometric_predictors(tree_attributes_dict, tree_xyz, crown_xyz, ground_height, attribute_kwargs)
+            )
+
         diameters, completeness_indices, layer_diameter_std = stem_diameter(
             stem_xyz, ground_height=ground_height, target_heights=target_heights, **stem_diameter_kwargs
         )
 
         missing_breast_height_diameter = np.isnan(diameters) & np.isclose(target_heights, 1.3)
         if allometric_model is not None and missing_breast_height_diameter.any():
-            fallback_tree_height = tree_attributes_dict.get("tree_height")
-            if fallback_tree_height is None:
-                fallback_tree_height = tree_height(
-                    tree_xyz, ground_height=ground_height, **attribute_kwargs.get("tree_height", {})
-                )
-            fallback_crown_width = tree_attributes_dict.get("crown_width")
-            if fallback_crown_width is None:
-                fallback_crown_width = crown_width(crown_xyz, **attribute_kwargs.get("crown_width", {}))
+            fallback_tree_height, fallback_crown_width = _allometric_predictors(
+                tree_attributes_dict, tree_xyz, crown_xyz, ground_height, attribute_kwargs
+            )
             fallback_diameter = allometric_model.predict(
                 np.array([fallback_tree_height]), np.array([fallback_crown_width])
             )[0]
@@ -241,6 +267,42 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
         tree_attributes_dict["stem_direction"] = stem_direction(stem_xyz, **attribute_kwargs.get("stem_direction", {}))
 
     return tree_attributes_dict
+
+
+def _allometric_predictors(
+    tree_attributes_dict: Dict[str, Any],
+    tree_xyz: npt.NDArray,
+    crown_xyz: npt.NDArray,
+    ground_height: float,
+    attribute_kwargs: Dict[str, Dict[str, Any]],
+) -> Tuple[float, float]:
+    """
+    Returns the tree height and crown width used as predictors of the allometric stem diameter models. Values that
+    were already computed in :code:`tree_attributes` are reused, all others are computed with the same keyword
+    arguments that :code:`tree_attributes` uses for the respective attribute.
+
+    Args:
+        tree_attributes_dict: Attributes computed so far by :code:`tree_attributes`.
+        tree_xyz: Coordinates of all points belonging to the tree.
+        crown_xyz: Coordinates of the points belonging to the tree crown.
+        ground_height: Height of the ground surface underneath the tree.
+        attribute_kwargs: Additional keyword arguments for the computation of individual attributes (see
+            :code:`tree_attributes`).
+
+    Returns:
+        :Tuple of two elements:
+            - Tree height (see :code:`tree_height`).
+            - Crown width (see :code:`crown_width`).
+    """
+
+    height = tree_attributes_dict.get("tree_height")
+    if height is None:
+        height = tree_height(tree_xyz, ground_height=ground_height, **attribute_kwargs.get("tree_height", {}))
+    width = tree_attributes_dict.get("crown_width")
+    if width is None:
+        width = crown_width(crown_xyz, **attribute_kwargs.get("crown_width", {}))
+
+    return float(height), float(width)
 
 
 def bounding_box(xyz: npt.NDArray) -> Tuple[npt.NDArray, npt.NDArray]:
@@ -458,7 +520,7 @@ def tree_position(stem_xyz: npt.NDArray, tree_xyz: npt.NDArray) -> Tuple[float, 
     return float(mean_xy[0]), float(mean_xy[1])
 
 
-def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-many-positional-arguments
+def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-many-positional-arguments, too-many-branches, too-many-statements
     stem_xyz: npt.NDArray,
     ground_height: Optional[float] = None,
     target_heights: Optional[npt.NDArray] = None,
@@ -479,6 +541,10 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
     ellipse_filter_threshold: float = 0.6,
     gam_max_radius_diff: Optional[float] = 0.3,
     random_seed: Optional[int] = None,
+    filter_allometric_model: Optional[StemDiameterAllometricModel] = None,
+    max_deviation_factor: float = 3.0,
+    filter_tree_height: Optional[float] = None,
+    filter_crown_width: Optional[float] = None,
 ) -> Tuple[npt.NDArray, npt.NDArray, float]:
     r"""
     Estimates the stem diameter at the target height using the circle / ellipse fitting approach of the treeX algorithm
@@ -494,7 +560,8 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
     circle or ellipse to normalize the points (if the GAM fit is invalid, the diameter of the circle or ellipse is
     used instead). Finally, a linear model is fitted to the diameters of the selected layers to predict the stem
     diameter as a function of the height above the ground, and the predictions of this model for :code:`target_heights`
-    are returned as the estimated diameters.
+    are returned as the estimated diameters. Optionally, the estimated diameter at breast height (1.3 m above the
+    ground) is checked for plausibility using an allometric model (see :code:`filter_allometric_model`).
 
     Args:
         stem_xyz: Coordinates of the points belonging to the tree stem.
@@ -533,12 +600,31 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         random_seed: Seed for the random number generator used for circle fitting and for the small random offset
             added to the point radii before fitting the GAM (to avoid perfect separation). If :code:`None`, the
             random number generator is not seeded.
+        filter_allometric_model: Allometric model (see :code:`pointtree.tree_attributes.stem_diameter.\
+            StemDiameterAllometricModel`) used to reject implausible stem diameters, e.g., stem diameters that are
+            far too large for the tree height because the stem points of a young tree were poorly segmented. The
+            estimated stem diameter at breast height (1.3 m above the ground) is compared with the model's prediction
+            from :code:`filter_tree_height` and :code:`filter_crown_width`. If it deviates by more than a factor of
+            :code:`max_deviation_factor` (see :code:`pointtree.tree_attributes.stem_diameter.\
+            StemDiameterAllometricModel.is_implausible`), the stem diameters at all target heights are set to
+            :code:`NaN`, since they are all derived from the same stem layers. If 1.3 m is not among
+            :code:`target_heights`, the diameter at breast height is estimated additionally for the check, but is not
+            returned. The check is skipped if :code:`filter_tree_height` or :code:`filter_crown_width` is not
+            positive. To use a general model from the literature, pass
+            :code:`StemDiameterAllometricModel.jucker_2017()`. If :code:`None`, no stem diameters are rejected.
+        max_deviation_factor: Maximum factor by which the stem diameter at breast height may be larger or smaller
+            than the prediction of :code:`filter_allometric_model` to be considered plausible. Must be greater than
+            1. Only used if :code:`filter_allometric_model` is not :code:`None`.
+        filter_tree_height: Height of the tree (see :code:`tree_height`), used as a predictor of
+            :code:`filter_allometric_model`. Must be provided if :code:`filter_allometric_model` is not :code:`None`.
+        filter_crown_width: Crown width of the tree (see :code:`crown_width`), used as a predictor of
+            :code:`filter_allometric_model`. Must be provided if :code:`filter_allometric_model` is not :code:`None`.
 
     Returns:
         :Tuple of three elements:
             - Estimated stem diameters at the target heights. :code:`NaN` if the diameter could not be estimated,
               e.g., because :code:`stem_xyz` does not contain enough points in at least :code:`std_num_layers`
-              valid layers.
+              valid layers, or if it was rejected as implausible by :code:`filter_allometric_model`.
             - Circumferential completeness indices of the circles fitted to the :code:`std_num_layers` layers that
               were used to estimate the stem diameter. :code:`NaN` for a layer if the diameter could not be
               estimated, or if the ellipse fallback was used for the respective layer combination instead of
@@ -554,7 +640,19 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         |
         | :math:`T` = number of target heights
         | :math:`L` = number of layers used to estimate the stem diameters
+
+    Raises:
+        ValueError: If :code:`filter_allometric_model` is provided and :code:`max_deviation_factor` is not greater
+            than 1, or :code:`filter_tree_height` or :code:`filter_crown_width` is :code:`None`.
     """
+    if filter_allometric_model is not None:
+        if max_deviation_factor <= 1.0:
+            raise ValueError(f"max_deviation_factor must be greater than 1, but got {max_deviation_factor}.")
+        if filter_tree_height is None or filter_crown_width is None:
+            raise ValueError(
+                "filter_tree_height and filter_crown_width must be provided if filter_allometric_model is used."
+            )
+
     if target_heights is None:
         target_heights = np.array([1.3])
 
@@ -642,18 +740,33 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
     else:
         completeness_indices = no_completeness_indices
 
+    estimation_heights = np.asarray(target_heights)
+    if filter_allometric_model is not None and not np.isclose(estimation_heights, 1.3).any():
+        # the plausibility check requires the diameter at breast height, so it is estimated additionally
+        estimation_heights = np.append(estimation_heights, 1.3)
+
     diameters, _, _, _ = estimate_stem_diameter(
         combination_layer_xy,
         combination_batch_lengths,
         centers,
         fallback_diameters,
         combination_heights,
-        target_heights,
+        estimation_heights,
         gam_max_radius_diff,
         random_generator,
     )
 
-    return diameters, completeness_indices, layer_diameter_std
+    if filter_allometric_model is not None:
+        breast_height_diameter = diameters[np.flatnonzero(np.isclose(estimation_heights, 1.3))[0]]
+        if filter_allometric_model.is_implausible(
+            np.array([breast_height_diameter]),
+            np.array([filter_tree_height]),
+            np.array([filter_crown_width]),
+            max_deviation_factor=max_deviation_factor,
+        )[0]:
+            diameters = np.full_like(diameters, fill_value=np.nan)
+
+    return diameters[: len(target_heights)], completeness_indices, layer_diameter_std
 
 
 def stem_direction(stem_xyz: npt.NDArray) -> npt.NDArray:

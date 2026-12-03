@@ -1,4 +1,4 @@
-"""Tests for pointtree.tree_attributes."""
+"""Tests for pointtree.tree_attributes."""  # pylint: disable=too-many-lines
 
 from typing import Optional
 
@@ -416,6 +416,64 @@ class TestStemDiameter:
         assert np.isnan(completeness_indices).all()
         np.testing.assert_array_almost_equal(layer_diameter_std, np.zeros_like(layer_diameter_std), decimal=3)
 
+    @pytest.mark.parametrize("target_heights", [np.array([1.3, 2.0]), np.array([2.0])])
+    @pytest.mark.parametrize("max_deviation_factor, expect_rejection", [(3.0, True), (20.0, False)])
+    def test_filter_allometric_model(
+        self, target_heights: npt.NDArray, max_deviation_factor: float, expect_rejection: bool
+    ):
+        stem_xyz = generate_cylinder_points(radius=0.15, min_z=0.0, max_z=4.3)
+        # for a tree height of 7.0 and a crown width of 2.0, the model of Jucker et al. (2017) predicts a stem
+        # diameter of about 0.047, while the actual stem diameter is 0.3 (i.e., about 6.4 times larger)
+
+        diameters, completeness_indices, layer_diameter_std = stem_diameter(
+            stem_xyz,
+            target_heights=target_heights,
+            filter_allometric_model=StemDiameterAllometricModel.jucker_2017(),
+            max_deviation_factor=max_deviation_factor,
+            filter_tree_height=7.0,
+            filter_crown_width=2.0,
+        )
+
+        # the diameter at breast height is only estimated additionally for the check, but not returned
+        assert diameters.shape == target_heights.shape
+        if expect_rejection:
+            assert np.isnan(diameters).all()
+        else:
+            np.testing.assert_allclose(diameters, np.full_like(diameters, fill_value=0.3), atol=0.01)
+        # the information about the fitted layers is kept even if the diameter is rejected
+        assert not np.isnan(completeness_indices).any()
+        assert not np.isnan(layer_diameter_std)
+
+    def test_filter_allometric_model_is_skipped_for_zero_crown_width(self):
+        stem_xyz = generate_cylinder_points(radius=0.15, min_z=0.0, max_z=4.3)
+
+        diameters, _, _ = stem_diameter(
+            stem_xyz,
+            filter_allometric_model=StemDiameterAllometricModel.jucker_2017(),
+            filter_tree_height=7.0,
+            filter_crown_width=0.0,
+        )
+
+        assert diameters[0] == pytest.approx(0.3, abs=0.01)
+
+    @pytest.mark.parametrize(
+        "max_deviation_factor, filter_tree_height, filter_crown_width",
+        [(1.0, 7.0, 2.0), (0.5, 7.0, 2.0), (3.0, None, 2.0), (3.0, 7.0, None)],
+    )
+    def test_filter_allometric_model_invalid_arguments(
+        self, max_deviation_factor: float, filter_tree_height: Optional[float], filter_crown_width: Optional[float]
+    ):
+        stem_xyz = generate_cylinder_points(radius=0.15, min_z=0.0, max_z=4.3)
+
+        with pytest.raises(ValueError):
+            stem_diameter(
+                stem_xyz,
+                filter_allometric_model=StemDiameterAllometricModel.jucker_2017(),
+                max_deviation_factor=max_deviation_factor,
+                filter_tree_height=filter_tree_height,
+                filter_crown_width=filter_crown_width,
+            )
+
 
 class TestTreeHeight:
     """Tests for pointtree.tree_attributes.tree_height."""
@@ -519,7 +577,7 @@ class TestUnderBranchHeight:
         assert np.isnan(height)
 
 
-class TestTreeAttributes:
+class TestTreeAttributes:  # pylint: disable=too-many-public-methods
     """Tests for pointtree.tree_attributes.tree_attributes."""
 
     def make_tree(self, angular_fraction: float = 1.0):
@@ -755,6 +813,82 @@ class TestTreeAttributes:
         )
 
         assert attributes["stem_diameter_1.3"] == pytest.approx(0.3, abs=0.01)
+
+    @pytest.mark.parametrize("max_stem_diameter_deviation_factor, expect_rejection", [(3.0, True), (20.0, False)])
+    def test_stem_diameter_filter(self, max_stem_diameter_deviation_factor: float, expect_rejection: bool):
+        tree_xyz, classification = self.make_tree()
+        # tree_height = 7.0, crown_width = 2.0, so that the model of Jucker et al. (2017) predicts a stem diameter of
+        # about 0.047, while the actual stem diameter is 0.3 (i.e., about 6.4 times larger)
+
+        attributes = tree_attributes(
+            tree_xyz,
+            attributes=["stem_diameter"],
+            classification=classification,
+            stem_class_ids=[0],
+            leaf_class_ids=[1],
+            stem_diameter_filter_allometric_model=StemDiameterAllometricModel.jucker_2017(),
+            max_stem_diameter_deviation_factor=max_stem_diameter_deviation_factor,
+            attribute_kwargs={
+                "stem_diameter": {"target_heights": np.array([1.3, 2.0])},
+                "tree_height": {"outlier_quantile": None},
+            },
+        )
+
+        for key in ["stem_diameter_1.3", "stem_diameter_2.0"]:
+            if expect_rejection:
+                assert np.isnan(attributes[key])
+            else:
+                assert attributes[key] == pytest.approx(0.3, abs=0.01)
+        assert not np.isnan(attributes["stem_diameter_layer_std"])
+
+    def test_stem_diameter_filter_is_skipped_without_crown_points(self):
+        tree_xyz, classification = self.make_tree()
+
+        attributes = tree_attributes(
+            tree_xyz,
+            attributes=["stem_diameter"],
+            classification=classification,
+            stem_class_ids=[0],
+            leaf_class_ids=[3],  # no crown points, so that the crown width is zero
+            stem_diameter_filter_allometric_model=StemDiameterAllometricModel.jucker_2017(),
+        )
+
+        assert attributes["stem_diameter_1.3"] == pytest.approx(0.3, abs=0.01)
+
+    def test_rejected_stem_diameter_falls_back_to_allometric_model(self):
+        tree_xyz, classification = self.make_tree()
+        allometric_model = StemDiameterAllometricModel(scale=1.0, exponent=1.0, correction_factor=1.0)
+
+        attributes = tree_attributes(
+            tree_xyz,
+            attributes=["stem_diameter"],
+            classification=classification,
+            stem_class_ids=[0],
+            leaf_class_ids=[1],
+            allometric_model=allometric_model,
+            stem_diameter_filter_allometric_model=StemDiameterAllometricModel.jucker_2017(),
+            attribute_kwargs={
+                "stem_diameter": {"target_heights": np.array([1.3, 2.0])},
+                "tree_height": {"outlier_quantile": None},
+            },
+        )
+
+        assert attributes["stem_diameter_1.3"] == pytest.approx(14.0)
+        assert np.isnan(attributes["stem_diameter_2.0"])
+
+    @pytest.mark.parametrize("max_stem_diameter_deviation_factor", [1.0, 0.5])
+    def test_invalid_max_stem_diameter_deviation_factor(self, max_stem_diameter_deviation_factor: float):
+        tree_xyz, classification = self.make_tree()
+
+        with pytest.raises(ValueError):
+            tree_attributes(
+                tree_xyz,
+                attributes=["stem_diameter"],
+                classification=classification,
+                stem_class_ids=[0],
+                stem_diameter_filter_allometric_model=StemDiameterAllometricModel.jucker_2017(),
+                max_stem_diameter_deviation_factor=max_stem_diameter_deviation_factor,
+            )
 
     def test_attribute_kwargs_are_passed_to_the_respective_attribute_function(self):
         tree_xyz, classification = self.make_tree()

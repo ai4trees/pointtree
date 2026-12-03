@@ -119,3 +119,75 @@ class TestStemDiameterAllometricModel:
             StemDiameterAllometricModel(num_bins=50).fit(
                 np.array([10.0, 20.0]), np.array([2.0, 3.0]), np.array([0.2, 0.3])
             )
+
+    def test_jucker_2017(self):
+        model = StemDiameterAllometricModel.jucker_2017()
+
+        tree_heights = np.array([4.0, 20.0, 30.0])
+        crown_widths = np.array([3.0, 5.0, 10.0])
+        # Jucker et al. (2017), Equation 6, with the stem diameter converted from cm to m
+        expected_diameters = np.exp(0.056**2 / 2) * 0.557 * (tree_heights * crown_widths) ** 0.809 / 100
+
+        np.testing.assert_allclose(model.predict(tree_heights, crown_widths), expected_diameters)
+        np.testing.assert_allclose(
+            model.predict(tree_heights, crown_widths, apply_correction_factor=False),
+            0.557 * (tree_heights * crown_widths) ** 0.809 / 100,
+        )
+
+    @pytest.mark.parametrize(
+        "stem_diameter, tree_height, crown_width, expected_implausible",
+        [
+            (1.0, 4.0, 4.0, False),  # matches the prediction
+            (2.9, 4.0, 4.0, False),  # less than three times the prediction
+            (3.1, 4.0, 4.0, True),  # more than three times the prediction
+            (1.0 / 2.9, 4.0, 4.0, False),  # more than a third of the prediction
+            (1.0 / 3.1, 4.0, 4.0, True),  # less than a third of the prediction
+            (np.nan, 4.0, 4.0, False),  # stem diameter is missing
+            (10.0, np.nan, 4.0, False),  # tree height is missing
+            (10.0, 4.0, 0.0, False),  # crown width is zero
+            (10.0, 0.0, 4.0, False),  # tree height is zero
+        ],
+    )
+    def test_is_implausible(
+        self, stem_diameter: float, tree_height: float, crown_width: float, expected_implausible: bool
+    ):
+        # predicts a stem diameter of 1.0 for a tree height of 4.0 and a crown width of 4.0
+        model = StemDiameterAllometricModel(scale=1.0 / 16.0, exponent=1.0, correction_factor=2.0)
+
+        implausible = model.is_implausible(
+            np.array([stem_diameter]), np.array([tree_height]), np.array([crown_width]), max_deviation_factor=3.0
+        )
+
+        assert implausible.dtype == np.bool_
+        np.testing.assert_array_equal(implausible, np.array([expected_implausible]))
+
+    def test_is_implausible_for_multiple_trees(self):
+        model = StemDiameterAllometricModel.jucker_2017()
+        # a young tree with a stem diameter far too large for its size, a young tree with a plausible stem diameter,
+        # and a mature tree with a plausible stem diameter
+        stem_diameters = np.array([0.95, 0.04, 0.30])
+        tree_heights = np.array([4.0, 4.0, 25.0])
+        crown_widths = np.array([3.0, 3.0, 6.0])
+
+        implausible = model.is_implausible(stem_diameters, tree_heights, crown_widths)
+
+        np.testing.assert_array_equal(implausible, np.array([True, False, False]))
+
+    @pytest.mark.parametrize("max_deviation_factor", [1.0, 0.5])
+    def test_is_implausible_invalid_max_deviation_factor(self, max_deviation_factor: float):
+        model = StemDiameterAllometricModel.jucker_2017()
+
+        with pytest.raises(ValueError):
+            model.is_implausible(
+                np.array([0.3]), np.array([20.0]), np.array([5.0]), max_deviation_factor=max_deviation_factor
+            )
+
+    def test_is_implausible_mismatched_input_lengths(self):
+        model = StemDiameterAllometricModel.jucker_2017()
+
+        with pytest.raises(ValueError):
+            model.is_implausible(np.array([0.3, 0.4]), np.array([20.0]), np.array([5.0]))
+
+    def test_is_implausible_before_fit_raises(self):
+        with pytest.raises(RuntimeError):
+            StemDiameterAllometricModel().is_implausible(np.array([0.3]), np.array([20.0]), np.array([5.0]))

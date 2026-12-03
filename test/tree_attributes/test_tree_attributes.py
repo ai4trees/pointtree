@@ -1,5 +1,7 @@
 """Tests for pointtree.tree_attributes."""
 
+from typing import Optional
+
 import numpy as np
 import numpy.typing as npt
 import pytest
@@ -424,18 +426,51 @@ class TestTreeHeight:
     def test_without_ground_height(self):
         xyz = np.array([[0.0, 0.0, 1.5], [0.0, 0.0, 5.5]], dtype=np.float64)
 
-        assert tree_height(xyz) == pytest.approx(4.0)
+        assert tree_height(xyz, outlier_quantile=None) == pytest.approx(4.0)
 
     def test_with_ground_height(self):
         xyz = np.array([[0.0, 0.0, 1.5], [0.0, 0.0, 5.5]], dtype=np.float64)
 
-        assert tree_height(xyz, ground_height=1.0) == pytest.approx(4.5)
+        assert tree_height(xyz, ground_height=1.0, outlier_quantile=None) == pytest.approx(4.5)
 
     def test_points_below_ground_height(self):
         # e.g., on sloped terrain, some tree points can lie below the ground height at the tree position
         xyz = np.array([[0.0, 0.0, 1.5], [0.0, 0.0, 5.5]], dtype=np.float64)
 
-        assert tree_height(xyz, ground_height=3.0) == pytest.approx(4.0)
+        assert tree_height(xyz, ground_height=3.0, outlier_quantile=None) == pytest.approx(4.0)
+
+    def test_default_quantile_ignores_outliers(self):
+        # 101 points with z-coordinates 0, 1, ..., 100 and one outlier far above and below the tree each
+        z = np.concatenate([[-50.0], np.arange(101, dtype=np.float64), [200.0]])
+        xyz = np.column_stack([np.zeros_like(z), np.zeros_like(z), z])
+
+        expected_height = np.quantile(z, 0.975) - np.quantile(z, 0.025)
+
+        assert tree_height(xyz) == pytest.approx(expected_height)
+        assert tree_height(xyz) < 100.0
+        assert tree_height(xyz, outlier_quantile=None) == pytest.approx(250.0)
+
+    @pytest.mark.parametrize(
+        "outlier_quantile, expected_height", [(None, 100.0), (0.0, 100.0), (0.1, 80.0), (0.25, 50.0), (0.5, 0.0)]
+    )
+    def test_custom_quantile(self, outlier_quantile: Optional[float], expected_height: float):
+        z = np.arange(101, dtype=np.float64)
+        xyz = np.column_stack([np.zeros_like(z), np.zeros_like(z), z])
+
+        assert tree_height(xyz, outlier_quantile=outlier_quantile) == pytest.approx(expected_height)
+
+    def test_quantile_with_ground_height(self):
+        z = np.arange(101, dtype=np.float64)
+        xyz = np.column_stack([np.zeros_like(z), np.zeros_like(z), z])
+
+        assert tree_height(xyz, ground_height=-1.0, outlier_quantile=0.1) == pytest.approx(91.0)
+
+    @pytest.mark.parametrize("outlier_quantile", [-0.1, 0.6])
+    def test_invalid_quantile(self, outlier_quantile: float):
+        xyz = np.array([[0.0, 0.0, 1.5], [0.0, 0.0, 5.5]], dtype=np.float64)
+
+        with pytest.raises(ValueError):
+            tree_height(xyz, outlier_quantile=outlier_quantile)
 
 
 class TestTreePosition:
@@ -533,14 +568,18 @@ class TestTreeAttributes:
             "branch_points",
             "crown_points",
         }
-        assert attributes["tree_height"] == pytest.approx(tree_xyz[:, 2].max() - tree_xyz[:, 2].min())
+        assert attributes["tree_height"] == pytest.approx(
+            np.quantile(tree_xyz[:, 2], 0.975) - np.quantile(tree_xyz[:, 2], 0.025)
+        )
         assert attributes["crown_width"] == pytest.approx(2.0)
         # the crown points form a diamond with diagonals of length 2.0
         assert attributes["crown_polygon"].area == pytest.approx(2.0)
         assert attributes["crown_area"] == pytest.approx(2.0)
         assert attributes["tree_position"] == pytest.approx((0.0, 0.0), abs=0.01)
-        assert attributes["crown_base_height"] == pytest.approx(5.0)
-        assert attributes["under_branch_height"] == pytest.approx(4.5)
+        # by default, the ground height is estimated as the 0.025 quantile of the z-coordinates of the tree
+        ground_height = np.quantile(tree_xyz[:, 2], 0.025)
+        assert attributes["crown_base_height"] == pytest.approx(5.0 - ground_height)
+        assert attributes["under_branch_height"] == pytest.approx(4.5 - ground_height)
         assert attributes["stem_diameter_1.3"] == pytest.approx(0.3, abs=0.01)
         assert attributes["stem_diameter_layer_completeness"].shape == (6,)
         assert not np.isnan(attributes["stem_diameter_layer_completeness"]).any()
@@ -678,7 +717,7 @@ class TestTreeAttributes:
         # an angular fraction below the default min_completeness_idx of 0.3 causes every fitted circle to be
         # rejected, so the circle / ellipse fitting approach cannot estimate the stem diameter
         tree_xyz, classification = self.make_tree(angular_fraction=0.2)
-        # tree_height = 7.0 (crown top) - 0.0 (ground height, i.e., minimum z of the tree), crown_width = 2.0
+        # tree_height = 7.0 (crown top) - 0.0 (minimum z of the tree), crown_width = 2.0
         allometric_model = StemDiameterAllometricModel(scale=1.0, exponent=1.0, correction_factor=1.0)
 
         attributes = tree_attributes(
@@ -688,7 +727,10 @@ class TestTreeAttributes:
             stem_class_ids=[0],
             leaf_class_ids=[1],
             allometric_model=allometric_model if use_allometric_model else None,
-            attribute_kwargs={"stem_diameter": {"target_heights": np.array([1.3, 2.0])}},
+            attribute_kwargs={
+                "stem_diameter": {"target_heights": np.array([1.3, 2.0])},
+                "tree_height": {"outlier_quantile": None},
+            },
         )
 
         if use_allometric_model:
@@ -747,6 +789,74 @@ class TestTreeAttributes:
         )
 
         assert set(attributes.keys()) == {"tree_height"}
+
+    @pytest.mark.parametrize("ground_height_quantile", [None, 0.025])
+    def test_tree_height_is_consistent_with_crown_base_height(self, ground_height_quantile: Optional[float]):
+        # the tree height and the crown base height must be measured from the same (estimated) ground height
+        tree_xyz, classification = self.make_tree()
+        # outlier point far below the tree
+        tree_xyz = np.concatenate([tree_xyz, [[0.0, 0.0, -10.0]]])
+        classification = np.concatenate([classification, [0]])
+
+        attributes = tree_attributes(
+            tree_xyz,
+            attributes=["tree_height", "crown_base_height"],
+            classification=classification,
+            leaf_class_ids=[1],
+            ground_height_quantile=ground_height_quantile,
+        )
+
+        tree_top = np.quantile(tree_xyz[:, 2], 0.975)
+        crown_base = 5.0
+        assert attributes["tree_height"] - attributes["crown_base_height"] == pytest.approx(tree_top - crown_base)
+
+    @pytest.mark.parametrize("ground_height_quantile", [None, 0.0, 0.025, 0.1])
+    def test_ground_height_quantile(self, ground_height_quantile: Optional[float]):
+        tree_xyz, classification = self.make_tree()
+        # outlier point far below the tree
+        tree_xyz = np.concatenate([tree_xyz, [[0.0, 0.0, -10.0]]])
+        classification = np.concatenate([classification, [0]])
+
+        attributes = tree_attributes(
+            tree_xyz,
+            attributes=["crown_base_height", "under_branch_height"],
+            classification=classification,
+            stem_class_ids=[0],
+            branch_class_ids=[2],
+            leaf_class_ids=[1],
+            ground_height_quantile=ground_height_quantile,
+        )
+
+        if ground_height_quantile is None:
+            expected_ground_height = -10.0
+        else:
+            expected_ground_height = np.quantile(tree_xyz[:, 2], ground_height_quantile)
+        assert attributes["crown_base_height"] == pytest.approx(5.0 - expected_ground_height)
+        assert attributes["under_branch_height"] == pytest.approx(4.5 - expected_ground_height)
+        if ground_height_quantile is not None and ground_height_quantile > 0:
+            # the outlier point does not affect the estimated ground height
+            assert expected_ground_height >= 0.0
+
+    def test_provided_ground_height_takes_precedence_over_ground_height_quantile(self):
+        tree_xyz, classification = self.make_tree()
+
+        attributes = tree_attributes(
+            tree_xyz,
+            attributes=["crown_base_height"],
+            classification=classification,
+            leaf_class_ids=[1],
+            ground_height=1.0,
+            ground_height_quantile=0.5,
+        )
+
+        assert attributes["crown_base_height"] == pytest.approx(4.0)
+
+    @pytest.mark.parametrize("ground_height_quantile", [-0.1, 1.1])
+    def test_invalid_ground_height_quantile(self, ground_height_quantile: float):
+        tree_xyz, _ = self.make_tree()
+
+        with pytest.raises(ValueError):
+            tree_attributes(tree_xyz, attributes=["tree_height"], ground_height_quantile=ground_height_quantile)
 
     def test_without_classification_uses_all_points_for_every_attribute(self):
         tree_xyz, _ = self.make_tree()

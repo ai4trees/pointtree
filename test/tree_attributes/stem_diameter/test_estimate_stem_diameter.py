@@ -97,3 +97,34 @@ class TestEstimateStemDiameter:
         assert layer_diameters[1] == pytest.approx(fallback_diameters[1])
         assert polygon_vertices_per_layer[1] is None
         assert predicted_diameters[0] == pytest.approx((layer_diameters[0] + layer_diameters[1]) / 2)
+
+    def test_uses_fallback_diameters_when_gam_fitting_is_disabled(self):
+        layer_heights = np.array([1.0, 2.0])
+        centers = np.zeros((2, 2))
+
+        layers = [
+            generate_circle_points(np.array([[0.0, 0.0, 0.15]]), min_points=80, max_points=80, seed=seed)
+            for seed in range(2)
+        ]
+        layer_xy = np.concatenate(layers).astype(np.float64)
+        batch_lengths = np.array([len(layer) for layer in layers], dtype=np.int64)
+        # the fallback diameters deliberately differ from the true diameter of 0.3, so that it can be verified that
+        # they are used instead of a GAM fit
+        fallback_diameters = np.array([0.4, 0.6])
+
+        predicted_diameters, layer_diameters, gam_diameters, polygon_vertices_per_layer = estimate_stem_diameter(
+            layer_xy,
+            batch_lengths,
+            centers,
+            fallback_diameters,
+            layer_heights,
+            np.array([1.5]),
+            0.3,
+            np.random.default_rng(seed=0),
+            fit_gam=False,
+        )
+
+        np.testing.assert_array_equal(layer_diameters, fallback_diameters)
+        assert gam_diameters == [None, None]
+        assert polygon_vertices_per_layer == [None, None]
+        assert predicted_diameters[0] == pytest.approx(0.5)

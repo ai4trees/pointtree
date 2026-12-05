@@ -21,12 +21,15 @@ def estimate_stem_diameter(  # pylint: disable=too-many-locals
     target_heights: FloatArray,
     gam_max_radius_diff: Optional[float],
     random_generator: np.random.Generator,
+    *,
+    fit_gam: bool = True,
 ) -> Tuple[FloatArray, FloatArray, List[Optional[float]], List[Optional[FloatArray]]]:
     r"""
     Estimates the stem diameter at one or several given heights from circles or ellipses fitted to multiple
     horizontal stem layers. For each layer, the stem diameter is refined by fitting a generalized additive model
     (GAM) to the points of that layer, falling back to the corresponding entry of :code:`fallback_diameters` if the
-    GAM fit is invalid or the layer contains no points. A linear model is then fitted to the resulting per-layer
+    GAM fit is invalid or the layer contains no points. If :code:`fit_gam` is :code:`False`, no GAM is fitted and
+    :code:`fallback_diameters` is used for all layers. A linear model is then fitted to the resulting per-layer
     diameters to predict the stem diameter as a function of the height above the ground, and the predictions of this
     model for :code:`target_heights` are returned.
 
@@ -42,8 +45,10 @@ def estimate_stem_diameter(  # pylint: disable=too-many-locals
         target_heights: Heights above the ground at which the stem diameter is to be estimated.
         gam_max_radius_diff: If the difference between the minimum and the maximum of the radii predicted by the GAM
             for a layer is greater than this value, the GAM fit for that layer is considered invalid and
-            :code:`fallback_diameters` is used instead.
+            :code:`fallback_diameters` is used instead. Only used if :code:`fit_gam` is :code:`True`.
         random_generator: Random number generator used by :code:`estimate_stem_diameter_gam`.
+        fit_gam: Whether the stem diameter of each layer is to be refined by fitting a GAM. If :code:`False`, the
+            entries of :code:`fallback_diameters` are used as the layer diameters.
 
     Returns:
         :Tuple of four elements:
@@ -51,9 +56,9 @@ def estimate_stem_diameter(  # pylint: disable=too-many-locals
             - Diameter used for each layer (from the GAM if valid, otherwise the corresponding entry of
               :code:`fallback_diameters`).
             - Diameter predicted by the GAM for each layer, or :code:`None` for layers where the GAM fit is invalid
-              or the layer contains no points.
+              or the layer contains no points. :code:`None` for all layers if :code:`fit_gam` is :code:`False`.
             - Boundary polygon predicted by the GAM for each layer, or :code:`None` for layers that contain no
-              points.
+              points. :code:`None` for all layers if :code:`fit_gam` is :code:`False`.
 
     Shape:
         - :code:`layer_xy`: :math:`(N, 2)`
@@ -84,7 +89,7 @@ def estimate_stem_diameter(  # pylint: disable=too-many-locals
 
         diameter_gam: Optional[float] = None
         polygon_vertices: Optional[FloatArray] = None
-        if start_idx < end_idx:
+        if fit_gam and start_idx < end_idx:
             diameter_gam, polygon_vertices = estimate_stem_diameter_gam(
                 layer_xy[start_idx:end_idx], centers[layer_idx], gam_max_radius_diff, random_generator
             )

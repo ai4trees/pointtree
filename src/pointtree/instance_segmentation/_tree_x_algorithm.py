@@ -2,9 +2,8 @@
 
 __all__ = ["TreeXAlgorithm"]
 
-import multiprocessing
 from pathlib import Path
-from typing import Any, cast, Dict, List, Literal, Optional, Sequence, Tuple, Union
+from typing import cast, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 from circle_detection import MEstimator, Ransac
 import numpy as np
@@ -34,7 +33,7 @@ from pointtree._tree_x_algorithm_cpp import (  # type: ignore[import-untyped] # 
     collect_inputs_stem_layers_fitting as collect_inputs_stem_layers_fitting_cpp,
     collect_inputs_stem_layers_refined_fitting as collect_inputs_stem_layers_refined_fitting_cpp,
 )
-from pointtree.visualization import plot_fitted_shape
+from pointtree.visualization import plot_fitted_shapes
 
 from ._instance_segmentation_algorithm import InstanceSegmentationAlgorithm
 from .filters import (
@@ -1008,9 +1007,9 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
             layer_circles = flat_circles.reshape(len(unique_cluster_labels), num_layers, 3)
             layer_ellipses = flat_ellipses.reshape(len(unique_cluster_labels), num_layers, 5)
 
-            visualization_tasks: List[Tuple[Any, ...]] = []
-
-            batch_starts_xy = np.cumsum(np.concatenate((np.array([0], dtype=np.int64), batch_lengths_xy)))[:-1]
+            create_visualizations = self._visualization_folder is not None and point_cloud_id is not None
+            circle_visualization_paths: List[Optional[Path]] = [None] * len(batch_lengths_xy)
+            ellipse_visualization_paths: List[Optional[Path]] = [None] * len(batch_lengths_xy)
 
             for cluster_idx, label in enumerate(unique_cluster_labels):
                 for layer in range(num_layers):
@@ -1023,9 +1022,6 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
                         )
                         continue
 
-                    batch_start_idx_xy = batch_starts_xy[flat_idx]
-                    batch_end_idx_xy = batch_start_idx_xy + batch_lengths_xy[flat_idx]
-
                     has_circle = layer_circles[cluster_idx, layer, 2] != -1
                     has_ellipse = layer_ellipses[cluster_idx, layer, 2] != -1
 
@@ -1036,41 +1032,37 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
                             label,
                         )
                         continue
-                    if has_circle:
-                        if self._visualization_folder is not None and point_cloud_id is not None:
-                            visualization_path = (
-                                self._visualization_folder / point_cloud_id / f"circle_stem_{label}_layer_{layer}.png"
+                    if create_visualizations:
+                        visualization_folder = cast(Path, self._visualization_folder) / cast(str, point_cloud_id)
+                        if has_circle:
+                            circle_visualization_paths[flat_idx] = (
+                                visualization_folder / f"circle_stem_{label}_layer_{layer}.png"
                             )
-                            visualization_tasks.append(
-                                (
-                                    stem_layer_xy[batch_start_idx_xy:batch_end_idx_xy],
-                                    visualization_path,
-                                    layer_circles[cluster_idx, layer],
-                                )
-                            )
-                    if has_ellipse:
-                        if self._visualization_folder is not None and point_cloud_id is not None:
-                            visualization_path = (
-                                self._visualization_folder / point_cloud_id / f"ellipse_stem_{label}_layer_{layer}.png"
-                            )
-                            visualization_tasks.append(
-                                (
-                                    stem_layer_xy[batch_start_idx_xy:batch_end_idx_xy],
-                                    visualization_path,
-                                    None,
-                                    layer_ellipses[cluster_idx, layer],
-                                )
+                        if has_ellipse:
+                            ellipse_visualization_paths[flat_idx] = (
+                                visualization_folder / f"ellipse_stem_{label}_layer_{layer}.png"
                             )
 
-        if len(visualization_tasks) > 0:
+        if any(path is not None for path in circle_visualization_paths + ellipse_visualization_paths):
             with Profiler(
                 "Visualization of circles and ellipses fitted to stem candidates",
                 self._performance_tracker,
             ):
                 self._logger.info("Visualize circles / ellipses fitted to stem candidates...")
-                num_workers = self._num_workers if self._num_workers > 0 else multiprocessing.cpu_count()
-                with multiprocessing.Pool(processes=num_workers) as pool:
-                    pool.starmap(plot_fitted_shape, visualization_tasks)
+                plot_fitted_shapes(
+                    stem_layer_xy,
+                    batch_lengths_xy,
+                    circle_visualization_paths,
+                    circles=flat_circles,
+                    num_workers=self._num_workers,
+                )
+                plot_fitted_shapes(
+                    stem_layer_xy,
+                    batch_lengths_xy,
+                    ellipse_visualization_paths,
+                    ellipses=flat_ellipses,
+                    num_workers=self._num_workers,
+                )
 
         return (
             layer_circles,
@@ -1278,30 +1270,24 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
             if self._stem_search_ellipse_fitting:
                 ellipses = fit_ellipse(stem_layers_xy, batch_lengths_xy, num_workers=self._num_workers)
 
-            visualization_tasks: List[Tuple[Any, ...]] = []
+            create_visualizations = self._visualization_folder is not None and point_cloud_id is not None
+            circle_visualization_paths: List[Optional[Path]] = [None] * len(batch_lengths_xy)
+            ellipse_visualization_paths: List[Optional[Path]] = [None] * len(batch_lengths_xy)
 
             circle_idx = 0
-            batch_start_idx = 0
             for cluster_idx in range(num_clusters):
                 for layer in range(self._stem_search_circle_fitting_num_layers):
                     flat_idx = cluster_idx * num_layers + layer
-                    batch_end_idx = batch_start_idx + batch_lengths_xy[flat_idx]
+                    visualization_folder = None
+                    if create_visualizations:
+                        visualization_folder = cast(Path, self._visualization_folder) / cast(str, point_cloud_id)
 
                     if circle_detector.batch_lengths_circles[flat_idx] > 0:
                         layer_circles[cluster_idx, layer] = circle_detector.circles[circle_idx]
 
-                        if self._visualization_folder is not None and point_cloud_id is not None:
-                            visualization_path = (
-                                self._visualization_folder
-                                / point_cloud_id
-                                / f"refined_circle_stem_{cluster_idx}_layer_{layer}.png"
-                            )
-                            visualization_tasks.append(
-                                (
-                                    stem_layers_xy[batch_start_idx:batch_end_idx],
-                                    visualization_path,
-                                    circle_detector.circles[circle_idx],
-                                )
+                        if visualization_folder is not None:
+                            circle_visualization_paths[flat_idx] = (
+                                visualization_folder / f"refined_circle_stem_{cluster_idx}_layer_{layer}.png"
                             )
 
                     has_ellipse = ellipses is not None and ellipses[flat_idx, 2] != -1
@@ -1313,33 +1299,33 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
                         else:
                             has_ellipse = False
 
-                        if self._visualization_folder is not None and point_cloud_id is not None and has_ellipse:
-                            visualization_path = (
-                                self._visualization_folder
-                                / point_cloud_id
-                                / f"refined_ellipse_stem_{cluster_idx}_layer_{layer}.png"
-                            )
-                            visualization_tasks.append(
-                                (
-                                    stem_layers_xy[batch_start_idx:batch_end_idx],
-                                    visualization_path,
-                                    None,
-                                    ellipses[flat_idx],  # type: ignore[index]
-                                )
+                        if visualization_folder is not None and has_ellipse:
+                            ellipse_visualization_paths[flat_idx] = (
+                                visualization_folder / f"refined_ellipse_stem_{cluster_idx}_layer_{layer}.png"
                             )
 
                     circle_idx += circle_detector.batch_lengths_circles[flat_idx]
-                    batch_start_idx = batch_end_idx
 
-        if len(visualization_tasks) > 0:
+        if any(path is not None for path in circle_visualization_paths + ellipse_visualization_paths):
             with Profiler(
                 "Visualization of refined circles and ellipses fitted to stem candidates",
                 self._performance_tracker,
             ):
                 self._logger.info("Visualize refined circles / ellipses fitted to stem candidates...")
-                num_workers = self._num_workers if self._num_workers > 0 else multiprocessing.cpu_count()
-                with multiprocessing.Pool(processes=num_workers) as pool:
-                    pool.starmap(plot_fitted_shape, visualization_tasks)
+                plot_fitted_shapes(
+                    stem_layers_xy,
+                    batch_lengths_xy,
+                    circle_visualization_paths,
+                    circles=layer_circles.reshape(-1, 3),
+                    num_workers=self._num_workers,
+                )
+                plot_fitted_shapes(
+                    stem_layers_xy,
+                    batch_lengths_xy,
+                    ellipse_visualization_paths,
+                    ellipses=layer_ellipses.reshape(-1, 5),
+                    num_workers=self._num_workers,
+                )
 
         return layer_circles, layer_ellipses, stem_layers_xy, batch_lengths_xy
 
@@ -1659,7 +1645,8 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
 
         stem_diameters = np.empty(num_instances, dtype=stem_layer_xy.dtype)
 
-        visualization_tasks = []
+        gam_visualization_paths: List[Optional[Path]] = [None] * len(batch_lengths_xy)
+        gam_polygons: List[Optional[FloatArray]] = [None] * len(batch_lengths_xy)
 
         batch_starts = np.cumsum(np.concatenate((np.array([0], dtype=np.int64), batch_lengths_xy)))[:-1]
         for label in range(num_instances):
@@ -1679,9 +1666,6 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
             flat_indices = label * num_layers + best_combination
             combination_batch_lengths = batch_lengths_xy[flat_indices]
             combination_batch_starts = batch_starts[flat_indices]
-            combination_local_starts = np.cumsum(
-                np.concatenate((np.array([0], dtype=np.int64), combination_batch_lengths))
-            )[:-1]
             combination_layer_xy = np.concatenate(
                 [
                     stem_layer_xy[start : start + length]
@@ -1713,23 +1697,18 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
                     else:
                         file_name = f"gam_stem_{label}_layer_{layer}_invalid.png"
 
-                    visualization_path = self._visualization_folder / point_cloud_id / file_name
-                    local_start = combination_local_starts[combination_idx]
-                    local_end = local_start + combination_batch_lengths[combination_idx]
-                    visualization_tasks.append(
-                        (
-                            combination_layer_xy[local_start:local_end],
-                            visualization_path,
-                            None,
-                            None,
-                            polygon_vertices,
-                        )
+                    gam_visualization_paths[flat_indices[combination_idx]] = (
+                        self._visualization_folder / point_cloud_id / file_name
                     )
+                    gam_polygons[flat_indices[combination_idx]] = polygon_vertices
 
-        if len(visualization_tasks) > 0:
-            num_workers = self._num_workers if self._num_workers > 0 else multiprocessing.cpu_count()
-            with multiprocessing.Pool(processes=num_workers) as pool:
-                pool.starmap(plot_fitted_shape, visualization_tasks)
+        plot_fitted_shapes(
+            stem_layer_xy,
+            batch_lengths_xy,
+            gam_visualization_paths,
+            polygons=gam_polygons,
+            num_workers=self._num_workers,
+        )
 
         return stem_diameters
 

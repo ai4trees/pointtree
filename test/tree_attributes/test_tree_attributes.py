@@ -1,5 +1,6 @@
 """Tests for pointtree.tree_attributes."""  # pylint: disable=too-many-lines
 
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -416,6 +417,40 @@ class TestStemDiameter:
         assert np.isnan(completeness_indices).all()
         np.testing.assert_array_almost_equal(layer_diameter_std, np.zeros_like(layer_diameter_std), decimal=3)
 
+    @pytest.mark.parametrize("fit_ellipses", [False, True])
+    @pytest.mark.parametrize("use_pathlib", [True, False])
+    def test_visualization(self, fit_ellipses: bool, use_pathlib: bool, tmp_path: Path):
+        stem_xyz = generate_cylinder_points(radius=0.15, min_z=0.0, max_z=4.3, points_per_layer=100)
+        num_layers = 8
+        std_num_layers = 6
+        visualization_folder = tmp_path / "tree_1"
+
+        stem_diameter(
+            stem_xyz,
+            num_layers=num_layers,
+            std_num_layers=std_num_layers,
+            fit_ellipses=fit_ellipses,
+            random_seed=42,
+            visualization_folder=visualization_folder if use_pathlib else str(visualization_folder),
+        )
+
+        file_names = {path.name for path in visualization_folder.iterdir()}
+        expected_circle_and_ellipse_file_names = {f"circle_layer_{layer}.png" for layer in range(num_layers)}
+        if fit_ellipses:
+            expected_circle_and_ellipse_file_names.update({f"ellipse_layer_{layer}.png" for layer in range(num_layers)})
+        gam_file_names = {file_name for file_name in file_names if file_name.startswith("gam_layer_")}
+
+        assert len(gam_file_names) == std_num_layers
+        assert file_names == expected_circle_and_ellipse_file_names.union(gam_file_names)
+
+    def test_no_visualization_without_valid_layers(self, tmp_path: Path):
+        # all points are below the default layer_start of 1.0 m, so no layer contains enough points to fit a circle
+        stem_xyz = generate_cylinder_points(radius=0.15, min_z=0.0, max_z=0.5)
+
+        stem_diameter(stem_xyz, visualization_folder=tmp_path)
+
+        assert len(list(tmp_path.iterdir())) == 0
+
     @pytest.mark.parametrize("target_heights", [np.array([1.3, 2.0]), np.array([2.0])])
     @pytest.mark.parametrize("max_deviation_factor, expect_rejection", [(3.0, True), (20.0, False)])
     def test_filter_allometric_model(
@@ -769,6 +804,34 @@ class TestTreeAttributes:  # pylint: disable=too-many-public-methods
         }
         for key in ["stem_diameter_1.3", "stem_diameter_2.0", "stem_diameter_3.0"]:
             assert attributes[key] == pytest.approx(0.3, abs=0.01)
+
+    @pytest.mark.parametrize("use_pathlib", [True, False])
+    def test_stem_diameter_visualization(self, use_pathlib: bool, tmp_path: Path):
+        tree_xyz, classification = self.make_tree()
+        num_layers = 8
+        std_num_layers = 6
+        visualization_folder = tmp_path / "tree_1"
+
+        tree_attributes(
+            tree_xyz,
+            attributes=["stem_diameter"],
+            classification=classification,
+            stem_class_ids=[0],
+            leaf_class_ids=[1],
+            attribute_kwargs={
+                "stem_diameter": {"num_layers": num_layers, "std_num_layers": std_num_layers, "random_seed": 42}
+            },
+            visualization_folder=visualization_folder if use_pathlib else str(visualization_folder),
+        )
+
+        file_names = {path.name for path in visualization_folder.iterdir()}
+        circle_file_names = {file_name for file_name in file_names if file_name.startswith("circle_layer_")}
+        gam_file_names = {file_name for file_name in file_names if file_name.startswith("gam_layer_")}
+
+        # the stem is a perfect cylinder, so a valid circle is fitted to every layer
+        assert len(circle_file_names) == num_layers
+        assert len(gam_file_names) == std_num_layers
+        assert file_names == circle_file_names.union(gam_file_names)
 
     @pytest.mark.parametrize("use_allometric_model", (True, False))
     def test_stem_diameter_falls_back_to_allometric_model(self, use_allometric_model: bool):

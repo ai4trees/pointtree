@@ -676,11 +676,12 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
         assert expected_stem_positions.dtype == stem_positions.dtype
         np.testing.assert_almost_equal(expected_stem_positions, stem_positions)
 
+    @pytest.mark.parametrize("gam_fitting", [True, False])
     @pytest.mark.parametrize("create_visualization", [False, True])
     @pytest.mark.parametrize("scalar_type", [np.float32, np.float64])
     @pytest.mark.parametrize("empty_input_points", [False, True])
-    def test_compute_stem_diameters(  # pylint: disable=too-many-locals, too-many-branches, too-many-statements
-        self, create_visualization: bool, scalar_type: np.dtype, empty_input_points: bool, cache_dir
+    def test_compute_stem_diameters(  # pylint: disable=too-many-locals, too-many-branches, too-many-statements, too-many-positional-arguments
+        self, gam_fitting: bool, create_visualization: bool, scalar_type: np.dtype, empty_input_points: bool, cache_dir
     ):
         point_cloud_id = None
         visualization_folder = None
@@ -693,6 +694,7 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
         algorithm = TreeXAlgorithm(
             stem_search_circle_fitting_num_layers=num_layers,
             stem_search_circle_fitting_std_num_layers=num_layers - 1,
+            stem_search_gam_fitting=gam_fitting,
             stem_search_gam_max_radius_diff=0.05,
             visualization_folder=visualization_folder,
         )
@@ -751,6 +753,8 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
 
                     expected_visualization_paths.append(visualization_folder / "test" / expected_file_name)
 
+        # the points lie exactly on the fitted circles / ellipses, so the expected diameters are the same with and
+        # without GAM fitting (for the ellipse-based stem, the GAM fit is invalid and the ellipse diameters are used)
         expected_stem_radii = np.array([1 - 0.03, 1 - 0.03], dtype=np.float64)
 
         stem_diameters = algorithm.compute_stem_diameters(
@@ -769,7 +773,7 @@ class TestTreeXAlgorithm:  # pylint: disable=too-many-public-methods
 
         if create_visualization and not empty_input_points:
             for expected_path in expected_visualization_paths:
-                assert expected_path.exists()
+                assert expected_path.exists() == gam_fitting
 
     @pytest.mark.parametrize("crs", [None, "EPSG:4326"])
     def test_export_dtm(self, crs: Optional[str], cache_dir):

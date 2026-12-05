@@ -549,6 +549,7 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
     filter_tree_height: Optional[float] = None,
     filter_crown_width: Optional[float] = None,
     visualization_folder: Optional[Union[str, Path]] = None,
+    fit_gam: bool = True,
 ) -> Tuple[npt.NDArray, npt.NDArray, float]:
     r"""
     Estimates the stem diameter at the target height using the circle / ellipse fitting approach of the treeX algorithm
@@ -559,14 +560,15 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
     :code:`std_num_layers` layers with a valid circle fit, the combination with the lowest standard deviation of the
     fitted diameters is selected, provided that this standard deviation does not exceed :code:`max_std_diameter`. If
     no such combination of circles exists, the same selection is repeated using the fitted ellipses (if
-    :code:`fit_ellipses` is :code:`True`). For each layer of the selected combination, the stem diameter is refined
-    by fitting a generalized additive model (GAM) to the points of that layer, using the center of the respective
-    circle or ellipse to normalize the points (if the GAM fit is invalid, the diameter of the circle or ellipse is
-    used instead). Finally, a linear model is fitted to the diameters of the selected layers to predict the stem
-    diameter as a function of the height above the ground, and the predictions of this model for :code:`target_heights`
-    are returned as the estimated diameters. Optionally, the estimated diameter at breast height (1.3 m above the
-    ground) is checked for plausibility using an allometric model (see :code:`filter_allometric_model`). The fitted
-    circles, ellipses, and GAM outlines can be plotted for inspection (see :code:`visualization_folder`).
+    :code:`fit_ellipses` is :code:`True`). If :code:`fit_gam` is :code:`True`, the stem diameter of each layer of the
+    selected combination is refined by fitting a generalized additive model (GAM) to the points of that layer, using
+    the center of the respective circle or ellipse to normalize the points (if the GAM fit is invalid, the diameter of
+    the circle or ellipse is used instead). Otherwise, the diameters of the circles or ellipses are used. Finally, a
+    linear model is fitted to the diameters of the selected layers to predict the stem diameter as a function of the
+    height above the ground, and the predictions of this model for :code:`target_heights` are returned as the
+    estimated diameters. Optionally, the estimated diameter at breast height (1.3 m above the ground) is checked for
+    plausibility using an allometric model (see :code:`filter_allometric_model`). The fitted circles, ellipses, and GAM
+    outlines can be plotted for inspection (see :code:`visualization_folder`).
 
     Args:
         stem_xyz: Coordinates of the points belonging to the tree stem.
@@ -601,7 +603,7 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         gam_max_radius_diff: If the difference between the minimum and the maximum of the radii predicted by the GAM
             is greater than this value, the GAM fit is considered invalid and the diameter of the fitted circle or
             ellipse is used instead. If :code:`None`, the GAM fit is never considered invalid based on this
-            criterion.
+            criterion. Only used if :code:`fit_gam` is :code:`True`.
         random_seed: Seed for the random number generator used for circle fitting and for the small random offset
             added to the point radii before fitting the GAM (to avoid perfect separation). If :code:`None`, the
             random number generator is not seeded.
@@ -627,11 +629,14 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         visualization_folder: Path of a directory in which to store visualizations of the shapes fitted to the
             horizontal layers. For each layer with a valid circle / ellipse fit, the points of the layer and the fitted
             circle / ellipse are plotted (files :code:`circle_layer_<layer>.png` and
-            :code:`ellipse_layer_<layer>.png`). For each layer of the selected combination of layers, the stem outline
-            predicted by the GAM is plotted (file :code:`gam_layer_<layer>.png`, or
-            :code:`gam_layer_<layer>_invalid.png` if the GAM fit is invalid and the diameter of the circle or ellipse
-            is used instead). Since the file names do not identify the tree, a separate directory should be used for
-            each tree. If set to :code:`None`, no visualizations are created.
+            :code:`ellipse_layer_<layer>.png`). If :code:`fit_gam` is :code:`True`, the stem outline predicted by the
+            GAM is plotted for each layer of the selected combination of layers (file :code:`gam_layer_<layer>.png`,
+            or :code:`gam_layer_<layer>_invalid.png` if the GAM fit is invalid and the diameter of the circle or
+            ellipse is used instead). Since the file names do not identify the tree, a separate directory should be
+            used for each tree. If set to :code:`None`, no visualizations are created.
+        fit_gam: Whether the stem diameters of the selected layers are to be refined by fitting a GAM. If
+            :code:`False`, the diameters of the fitted circles or ellipses are used directly, which is faster but less
+            accurate for stems with irregular cross-sections.
 
     Returns:
         :Tuple of three elements:
@@ -790,17 +795,23 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         estimation_heights,
         gam_max_radius_diff,
         random_generator,
+        fit_gam=fit_gam,
     )
 
     if isinstance(visualization_folder, Path):
+        gam_file_paths: List[Optional[Path]] = []
+        for layer, gam_diameter, polygon_vertices in zip(best_combination, gam_diameters, polygon_vertices_per_layer):
+            if polygon_vertices is None:
+                gam_file_paths.append(None)
+            elif gam_diameter is not None:
+                gam_file_paths.append(visualization_folder / f"gam_layer_{layer}.png")
+            else:
+                gam_file_paths.append(visualization_folder / f"gam_layer_{layer}_invalid.png")
+
         plot_fitted_shapes(
             combination_layer_xy,
             combination_batch_lengths,
-            [
-                visualization_folder
-                / (f"gam_layer_{layer}.png" if gam_diameter is not None else f"gam_layer_{layer}_invalid.png")
-                for layer, gam_diameter in zip(best_combination, gam_diameters)
-            ],
+            gam_file_paths,
             polygons=polygon_vertices_per_layer,
         )
 

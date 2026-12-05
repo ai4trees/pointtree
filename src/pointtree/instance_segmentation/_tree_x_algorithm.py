@@ -298,16 +298,19 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
     From these predictions, the stem's boundary polygon is constructed and the stem diameter is estimated from the area
     of the boundary polygon. Finally, a linear model is fitted that predicts the stem diameter from the layer height.
     The prediction of the fitted model for a height of 1.3 m is used as an estimate of the stem diameter at breast
-    height.
+    height. If :code:`stem_search_gam_fitting` is :code:`False`, no GAM is fitted and the linear model is fitted to the
+    diameters of the selected circles or ellipses instead.
 
     Parameters:
+        stem_search_gam_fitting: Whether the stem diameters of the selected layers should be refined by fitting a GAM.
         stem_search_gam_buffer_width: If the refined circle fitting is deactivated (i.e.,
             :code:`stem_search_refined_circle_fitting` is set to :code:`False`), all points in a buffer area around
             the outline of the initial circle / ellipse are cut out for the GAM fitting. This parameter defines the
             width of the buffer area.
         stem_search_gam_max_radius_diff: If the difference between the minimum and the maximum of predicted radii is
             greater than this parameter, the fitted GAM is considered invalid, and the diameter of the fitted circle /
-            ellipse is used instead.
+            ellipse is used instead. This parameter is only used when :code:`stem_search_gam_fitting` is set to
+            :code:`True`.
 
     .. rubric:: 5. Tree Segmentation Using Region Growing
 
@@ -449,6 +452,7 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
         stem_search_circle_fitting_max_std_diameter: float = 0.04,
         stem_search_circle_fitting_max_std_position: Optional[float] = None,
         stem_search_circle_fitting_std_num_layers: int = 6,
+        stem_search_gam_fitting: bool = True,
         stem_search_gam_buffer_width: float = 0.03,
         stem_search_gam_max_radius_diff: Optional[float] = 0.3,
         # region growing parameters
@@ -552,6 +556,7 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
             self._stem_search_circle_fitting_max_std_position = np.inf
         self._stem_search_circle_fitting_std_num_layers = stem_search_circle_fitting_std_num_layers
 
+        self._stem_search_gam_fitting = stem_search_gam_fitting
         self._stem_search_gam_buffer_width = stem_search_gam_buffer_width
         self._stem_search_gam_max_radius_diff = stem_search_gam_max_radius_diff
 
@@ -1588,10 +1593,11 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
         For this purpose, the combination of :code:`stem_search_circle_fitting_std_num_layers` (constructor parameter)
         circles or ellipses with the smallest standard deviation of the diameters is selected. The stem diameter for
         each selected layer is computed by fitting a GAM to the points of that layer, using the centers of the
-        previously fitted circles or ellipses to normalize the points. A linear model is then fitted to the stem
-        diameters obtained from the GAM to predict the stem diameter as a function of the height above the ground. The
-        prediction of the linear model for a height of 1.3 m above the ground is returned as an estimate of the stem
-        diameter at breast height.
+        previously fitted circles or ellipses to normalize the points. If :code:`stem_search_gam_fitting` (constructor
+        parameter) is :code:`False`, the diameters of the selected circles or ellipses are used instead. A linear model
+        is then fitted to the stem diameters of the selected layers to predict the stem diameter as a function of the
+        height above the ground. The prediction of the linear model for a height of 1.3 m above the ground is returned
+        as an estimate of the stem diameter at breast height.
 
         Args:
             layer_circles: Parameters of the circles that were fitted to the horizontal layers of each cluster. Each
@@ -1683,6 +1689,7 @@ class TreeXAlgorithm(InstanceSegmentationAlgorithm):  # pylint: disable=too-many
                 np.array([1.3], dtype=stem_layer_xy.dtype),
                 self._stem_search_gam_max_radius_diff,
                 self._random_generator,
+                fit_gam=self._stem_search_gam_fitting,
             )
             stem_diameters[label] = diameters[0]
 

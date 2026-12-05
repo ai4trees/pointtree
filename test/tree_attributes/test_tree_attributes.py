@@ -348,12 +348,13 @@ class TestStemDiameter:
         assert np.isnan(completeness_indices).all()
         assert np.isnan(layer_diameter_std)
 
-    def test_multiple_target_heights(self):
+    @pytest.mark.parametrize("fit_gam", [True, False])
+    def test_multiple_target_heights(self, fit_gam: bool):
         # the cylinder has a constant radius, so the diameter estimate should be the same at every target height
         stem_xyz = generate_cylinder_points(radius=0.15, min_z=0.0, max_z=4.3, points_per_layer=100)
 
         diameters, completeness_indices, layer_diameter_std = stem_diameter(
-            stem_xyz, target_heights=np.array([1.3, 2.0, 3.0]), std_num_layers=6, random_seed=42
+            stem_xyz, target_heights=np.array([1.3, 2.0, 3.0]), std_num_layers=6, random_seed=42, fit_gam=fit_gam
         )
 
         assert diameters.shape == (3,)
@@ -417,9 +418,10 @@ class TestStemDiameter:
         assert np.isnan(completeness_indices).all()
         np.testing.assert_array_almost_equal(layer_diameter_std, np.zeros_like(layer_diameter_std), decimal=3)
 
+    @pytest.mark.parametrize("fit_gam", [True, False])
     @pytest.mark.parametrize("fit_ellipses", [False, True])
     @pytest.mark.parametrize("use_pathlib", [True, False])
-    def test_visualization(self, fit_ellipses: bool, use_pathlib: bool, tmp_path: Path):
+    def test_visualization(self, fit_gam: bool, fit_ellipses: bool, use_pathlib: bool, tmp_path: Path):
         stem_xyz = generate_cylinder_points(radius=0.15, min_z=0.0, max_z=4.3, points_per_layer=100)
         num_layers = 8
         std_num_layers = 6
@@ -430,6 +432,7 @@ class TestStemDiameter:
             num_layers=num_layers,
             std_num_layers=std_num_layers,
             fit_ellipses=fit_ellipses,
+            fit_gam=fit_gam,
             random_seed=42,
             visualization_folder=visualization_folder if use_pathlib else str(visualization_folder),
         )
@@ -440,7 +443,7 @@ class TestStemDiameter:
             expected_circle_and_ellipse_file_names.update({f"ellipse_layer_{layer}.png" for layer in range(num_layers)})
         gam_file_names = {file_name for file_name in file_names if file_name.startswith("gam_layer_")}
 
-        assert len(gam_file_names) == std_num_layers
+        assert len(gam_file_names) == (std_num_layers if fit_gam else 0)
         assert file_names == expected_circle_and_ellipse_file_names.union(gam_file_names)
 
     def test_no_visualization_without_valid_layers(self, tmp_path: Path):

@@ -67,7 +67,6 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
     ground_height_quantile: Optional[float] = 0.025,
     stem_diameter_filter_allometric_model: Optional[StemDiameterAllometricModel] = None,
     max_stem_diameter_deviation_factor: float = 3.0,
-    visualization_folder: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
     Computes attributes for a single tree.
@@ -114,11 +113,6 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
             or smaller than the prediction of :code:`stem_diameter_filter_allometric_model` to be considered
             plausible. Must be greater than 1. Only used if :code:`stem_diameter_filter_allometric_model` is not
             :code:`None`.
-        visualization_folder: Path of a directory in which to store visualizations of the circles, ellipses, and GAM
-            outlines fitted to the horizontal stem layers when computing the stem diameter (see the
-            :code:`visualization_folder` argument of :code:`stem_diameter`). Since the file names do not identify the
-            tree, a separate directory should be used for each tree. If set to :code:`None`, no visualizations are
-            created.
 
     Returns:
         Dictionary containing the computed attributes. Depending on the requested :code:`attributes`, it contains
@@ -251,8 +245,6 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
             stem_diameter_kwargs["filter_tree_height"], stem_diameter_kwargs["filter_crown_width"] = (
                 _allometric_predictors(tree_attributes_dict, tree_xyz, crown_xyz, ground_height, attribute_kwargs)
             )
-        if visualization_folder is not None:
-            stem_diameter_kwargs["visualization_folder"] = visualization_folder
 
         diameters, completeness_indices, layer_diameter_std = stem_diameter(
             stem_xyz, ground_height=ground_height, target_heights=target_heights, **stem_diameter_kwargs

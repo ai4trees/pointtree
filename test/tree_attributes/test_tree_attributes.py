@@ -819,9 +819,13 @@ class TestTreeAttributes:  # pylint: disable=too-many-public-methods
             stem_class_ids=[0],
             leaf_class_ids=[1],
             attribute_kwargs={
-                "stem_diameter": {"num_layers": num_layers, "std_num_layers": std_num_layers, "random_seed": 42}
+                "stem_diameter": {
+                    "num_layers": num_layers,
+                    "std_num_layers": std_num_layers,
+                    "random_seed": 42,
+                    "visualization_folder": visualization_folder if use_pathlib else str(visualization_folder),
+                }
             },
-            visualization_folder=visualization_folder if use_pathlib else str(visualization_folder),
         )
 
         file_names = {path.name for path in visualization_folder.iterdir()}

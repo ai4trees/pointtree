@@ -15,13 +15,16 @@ __all__ = [
 ]
 
 
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 from circle_detection.operations import circumferential_completeness_index
 import numpy as np
 import numpy.typing as npt
 import shapely
 from sklearn.decomposition import PCA
+
+from pointtree.visualization import plot_fitted_shapes
 
 from .stem_diameter import (
     estimate_stem_diameter,
@@ -545,6 +548,7 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
     max_deviation_factor: float = 3.0,
     filter_tree_height: Optional[float] = None,
     filter_crown_width: Optional[float] = None,
+    visualization_folder: Optional[Union[str, Path]] = None,
 ) -> Tuple[npt.NDArray, npt.NDArray, float]:
     r"""
     Estimates the stem diameter at the target height using the circle / ellipse fitting approach of the treeX algorithm
@@ -561,7 +565,8 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
     used instead). Finally, a linear model is fitted to the diameters of the selected layers to predict the stem
     diameter as a function of the height above the ground, and the predictions of this model for :code:`target_heights`
     are returned as the estimated diameters. Optionally, the estimated diameter at breast height (1.3 m above the
-    ground) is checked for plausibility using an allometric model (see :code:`filter_allometric_model`).
+    ground) is checked for plausibility using an allometric model (see :code:`filter_allometric_model`). The fitted
+    circles, ellipses, and GAM outlines can be plotted for inspection (see :code:`visualization_folder`).
 
     Args:
         stem_xyz: Coordinates of the points belonging to the tree stem.
@@ -619,6 +624,14 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
             :code:`filter_allometric_model`. Must be provided if :code:`filter_allometric_model` is not :code:`None`.
         filter_crown_width: Crown width of the tree (see :code:`crown_width`), used as a predictor of
             :code:`filter_allometric_model`. Must be provided if :code:`filter_allometric_model` is not :code:`None`.
+        visualization_folder: Path of a directory in which to store visualizations of the shapes fitted to the
+            horizontal layers. For each layer with a valid circle / ellipse fit, the points of the layer and the fitted
+            circle / ellipse are plotted (files :code:`circle_layer_<layer>.png` and
+            :code:`ellipse_layer_<layer>.png`). For each layer of the selected combination of layers, the stem outline
+            predicted by the GAM is plotted (file :code:`gam_layer_<layer>.png`, or
+            :code:`gam_layer_<layer>_invalid.png` if the GAM fit is invalid and the diameter of the circle or ellipse
+            is used instead). Since the file names do not identify the tree, a separate directory should be used for
+            each tree. If set to :code:`None`, no visualizations are created.
 
     Returns:
         :Tuple of three elements:
@@ -655,6 +668,9 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
 
     if target_heights is None:
         target_heights = np.array([1.3])
+
+    if visualization_folder is not None:
+        visualization_folder = Path(visualization_folder)
 
     no_completeness_indices = np.full(std_num_layers, fill_value=np.nan)
 
@@ -699,6 +715,26 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         ellipse_filter_threshold=ellipse_filter_threshold,
         seed=random_seed,
     )
+
+    if isinstance(visualization_folder, Path):
+        plot_fitted_shapes(
+            stem_layer_xy,
+            batch_lengths,
+            [
+                visualization_folder / f"circle_layer_{layer}.png" if layer_circles[layer, 2] != -1 else None
+                for layer in range(num_layers)
+            ],
+            circles=layer_circles,
+        )
+        plot_fitted_shapes(
+            stem_layer_xy,
+            batch_lengths,
+            [
+                visualization_folder / f"ellipse_layer_{layer}.png" if layer_ellipses[layer, 2] != -1 else None
+                for layer in range(num_layers)
+            ],
+            ellipses=layer_ellipses,
+        )
 
     existing_circle_layers = np.flatnonzero(layer_circles[:, 2] != -1)
     best_combination, layer_diameter_std = select_best_stem_layer_combination(
@@ -745,7 +781,7 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         # the plausibility check requires the diameter at breast height, so it is estimated additionally
         estimation_heights = np.append(estimation_heights, 1.3)
 
-    diameters, _, _, _ = estimate_stem_diameter(
+    diameters, _, gam_diameters, polygon_vertices_per_layer = estimate_stem_diameter(
         combination_layer_xy,
         combination_batch_lengths,
         centers,
@@ -755,6 +791,18 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         gam_max_radius_diff,
         random_generator,
     )
+
+    if isinstance(visualization_folder, Path):
+        plot_fitted_shapes(
+            combination_layer_xy,
+            combination_batch_lengths,
+            [
+                visualization_folder
+                / (f"gam_layer_{layer}.png" if gam_diameter is not None else f"gam_layer_{layer}_invalid.png")
+                for layer, gam_diameter in zip(best_combination, gam_diameters)
+            ],
+            polygons=polygon_vertices_per_layer,
+        )
 
     if filter_allometric_model is not None:
         breast_height_diameter = diameters[np.flatnonzero(np.isclose(estimation_heights, 1.3))[0]]

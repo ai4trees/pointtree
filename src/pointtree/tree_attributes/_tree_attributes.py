@@ -337,23 +337,36 @@ def bounding_box(xyz: npt.NDArray) -> Tuple[npt.NDArray, npt.NDArray]:
     return xyz.min(axis=0), xyz.max(axis=0)
 
 
-def crown_base_height(crown_xyz: npt.NDArray, ground_height: float) -> float:
+def crown_base_height(crown_xyz: npt.NDArray, ground_height: float, outlier_quantile: Optional[float] = 0.025) -> float:
     """
     Computes the height of the crown base above the ground. The crown base height is estimated as the height of the
-    of the lowest leaf point above the ground.
+    lowest crown point above the ground. To make the crown base height more robust to outlier points below the crown,
+    the lowest crown point is by default determined using a quantile of the z-coordinates instead of the minimum
+    z-coordinate.
 
     Args:
         crown_xyz: Coordinates of the points belonging to the tree crown.
         ground_height: Height of the ground surface underneath the tree.
+        outlier_quantile: The :code:`outlier_quantile` quantile of the z-coordinates of :code:`crown_xyz` is used as
+            the height of the lowest crown point. Must be in :math:`[0, 1]`. If :code:`None`, the minimum z-coordinate
+            of :code:`crown_xyz` is used instead.
 
     Returns:
         Height of the crown base above the ground. :code:`NaN` if :code:`crown_xyz` is empty.
+
+    Raises:
+        ValueError: If :code:`outlier_quantile` is not in :math:`[0, 1]`.
     """
+
+    if outlier_quantile is not None and not 0.0 <= outlier_quantile <= 1.0:
+        raise ValueError(f"outlier_quantile must be in [0, 1], but got {outlier_quantile}.")
 
     if len(crown_xyz) == 0:
         return float("nan")
 
-    crown_base = float(crown_xyz[:, 2].min()) - ground_height
+    z = crown_xyz[:, 2]
+    min_z = float(z.min()) if outlier_quantile is None else float(np.quantile(z, outlier_quantile))
+    crown_base = min_z - ground_height
 
     return max(crown_base, 0.0)
 

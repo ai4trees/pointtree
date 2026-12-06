@@ -467,9 +467,7 @@ class TestStemDiameter:
         )
         stem_xyz = np.concatenate([stem_xyz, outlier_xyz])
 
-        diameters_many_iterations, _, _ = stem_diameter(
-            stem_xyz, ransac_iterations=1000, random_seed=42, fit_gam=False
-        )
+        diameters_many_iterations, _, _ = stem_diameter(stem_xyz, ransac_iterations=1000, random_seed=42, fit_gam=False)
         diameters_one_iteration, _, _ = stem_diameter(stem_xyz, ransac_iterations=1, random_seed=42, fit_gam=False)
 
         assert diameters_many_iterations[0] == pytest.approx(0.3, abs=0.01)

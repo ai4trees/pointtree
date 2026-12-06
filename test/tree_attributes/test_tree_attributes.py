@@ -135,7 +135,7 @@ class TestCrownBaseHeight:
     def test_valid(self):
         crown_xyz = np.array([[0.0, 0.0, 4.0], [0.0, 0.0, 6.0]], dtype=np.float64)
 
-        height = crown_base_height(crown_xyz, ground_height=0.0)
+        height = crown_base_height(crown_xyz, ground_height=0.0, outlier_quantile=None)
 
         assert height == pytest.approx(4.0)
 
@@ -148,6 +148,34 @@ class TestCrownBaseHeight:
 
     def test_no_crown_points(self):
         assert np.isnan(crown_base_height(np.empty((0, 3), dtype=np.float64), ground_height=0.0))
+
+    def test_default_quantile_ignores_outliers(self):
+        # 101 points with z-coordinates 10, 11, ..., 110 and one outlier far below the crown
+        z = np.concatenate([[-50.0], np.arange(10, 111, dtype=np.float64)])
+        crown_xyz = np.column_stack([np.zeros_like(z), np.zeros_like(z), z])
+
+        assert crown_base_height(crown_xyz, ground_height=0.0) == pytest.approx(np.quantile(z, 0.025))
+        assert crown_base_height(crown_xyz, ground_height=0.0) > 10.0
+        # without the quantile, the outlier pulls the crown base down to the ground
+        assert crown_base_height(crown_xyz, ground_height=0.0, outlier_quantile=None) == pytest.approx(0.0)
+
+    @pytest.mark.parametrize(
+        "outlier_quantile, expected_height", [(None, 10.0), (0.0, 10.0), (0.1, 20.0), (0.5, 60.0), (1.0, 110.0)]
+    )
+    def test_custom_quantile(self, outlier_quantile: Optional[float], expected_height: float):
+        z = np.arange(10, 111, dtype=np.float64)
+        crown_xyz = np.column_stack([np.zeros_like(z), np.zeros_like(z), z])
+
+        assert crown_base_height(crown_xyz, ground_height=0.0, outlier_quantile=outlier_quantile) == pytest.approx(
+            expected_height
+        )
+
+    @pytest.mark.parametrize("outlier_quantile", [-0.1, 1.1])
+    def test_invalid_quantile(self, outlier_quantile: float):
+        crown_xyz = np.array([[0.0, 0.0, 4.0], [0.0, 0.0, 6.0]], dtype=np.float64)
+
+        with pytest.raises(ValueError):
+            crown_base_height(crown_xyz, ground_height=0.0, outlier_quantile=outlier_quantile)
 
 
 class TestCrownPolygon:
@@ -1040,6 +1068,24 @@ class TestTreeAttributes:  # pylint: disable=too-many-public-methods
         tree_top = np.quantile(tree_xyz[:, 2], 0.975)
         crown_base = 5.0
         assert attributes["tree_height"] - attributes["crown_base_height"] == pytest.approx(tree_top - crown_base)
+
+    @pytest.mark.parametrize("outlier_quantile, expected_crown_base", [(None, 4.0), (0.5, 5.0)])
+    def test_crown_base_height_outlier_quantile(self, outlier_quantile: Optional[float], expected_crown_base: float):
+        tree_xyz, classification = self.make_tree()
+        # leaf point below the rest of the crown
+        tree_xyz = np.concatenate([tree_xyz, [[0.0, 0.0, 4.0]]])
+        classification = np.concatenate([classification, [1]])
+
+        attributes = tree_attributes(
+            tree_xyz,
+            attributes=["crown_base_height"],
+            classification=classification,
+            leaf_class_ids=[1],
+            ground_height=0.0,
+            attribute_kwargs={"crown_base_height": {"outlier_quantile": outlier_quantile}},
+        )
+
+        assert attributes["crown_base_height"] == pytest.approx(expected_crown_base)
 
     @pytest.mark.parametrize("ground_height_quantile", [None, 0.0, 0.025, 0.1])
     def test_ground_height_quantile(self, ground_height_quantile: Optional[float]):

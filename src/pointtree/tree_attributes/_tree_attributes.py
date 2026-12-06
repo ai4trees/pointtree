@@ -1,7 +1,5 @@
 """Computation of tree attributes from individual tree point clouds."""
 
-# pylint: disable=too-many-lines
-
 __all__ = [
     "tree_attributes",
     "bounding_box",

@@ -24,6 +24,7 @@ import numpy.typing as npt
 import shapely
 from sklearn.decomposition import PCA
 
+from pointtree.operations import statistical_outlier_removal
 from pointtree.visualization import plot_fitted_shapes
 
 from .stem_diameter import (
@@ -67,6 +68,8 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
     ground_height_quantile: Optional[float] = 0.025,
     stem_diameter_filter_allometric_model: Optional[StemDiameterAllometricModel] = None,
     max_stem_diameter_deviation_factor: float = 3.0,
+    outlier_removal_k: Optional[int] = None,
+    outlier_removal_std_multiplier: float = 2.0,
 ) -> Dict[str, Any]:
     """
     Computes attributes for a single tree.
@@ -113,6 +116,15 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
             or smaller than the prediction of :code:`stem_diameter_filter_allometric_model` to be considered
             plausible. Must be greater than 1. Only used if :code:`stem_diameter_filter_allometric_model` is not
             :code:`None`.
+        outlier_removal_k: Number of neighboring points to consider for the statistical outlier filter (see
+            :code:`pointtree.operations.statistical_outlier_removal`) that is applied to the crown points and to the
+            branch points before computing the crown attributes (crown area, crown base height, crown polygon, crown
+            volume, and crown width) and the under branch height. The filter makes these attributes more robust to
+            isolated points that were erroneously assigned to the tree or to the wrong semantic class. The crown
+            points and the branch points are filtered separately. The filtering does not affect the reported numbers
+            of crown and branch points. Must be positive. If :code:`None`, no outlier filter is applied.
+        outlier_removal_std_multiplier: Multiplier for the standard deviation in the calculation of the distance
+            threshold of the statistical outlier filter. Only used if :code:`outlier_removal_k` is not :code:`None`.
 
     Returns:
         Dictionary containing the computed attributes. Depending on the requested :code:`attributes`, it contains
@@ -148,10 +160,13 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
           points. :code:`NaN` if :code:`classification` or the respective class IDs are not provided.
 
     Raises:
-        ValueError: If :code:`ground_height_quantile` is not in :math:`[0, 1]`, or if
+        ValueError: If :code:`ground_height_quantile` is not in :math:`[0, 1]`, if
             :code:`stem_diameter_filter_allometric_model` is provided and :code:`max_stem_diameter_deviation_factor`
-            is not greater than 1.
+            is not greater than 1, or if :code:`outlier_removal_k` is not positive.
     """
+
+    if outlier_removal_k is not None and outlier_removal_k <= 0:
+        raise ValueError(f"outlier_removal_k must be positive, but got {outlier_removal_k}.")
 
     if ground_height_quantile is not None and not 0.0 <= ground_height_quantile <= 1.0:
         raise ValueError(f"ground_height_quantile must be in [0, 1], but got {ground_height_quantile}.")
@@ -193,6 +208,24 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
                 tree_attributes_dict[attribute_name] = float("nan")
             else:
                 tree_attributes_dict[attribute_name] = len(attribute_xyz)
+
+    if outlier_removal_k is not None:
+        # the outlier filter is only applied to the point sets that are needed for the requested attributes
+        crown_attributes = ["crown_area", "crown_base_height", "crown_polygon", "crown_volume", "crown_width"]
+        if allometric_model is not None or stem_diameter_filter_allometric_model is not None:
+            # the crown width is a predictor of the allometric stem diameter models
+            crown_attributes.append("stem_diameter")
+        uses_crown_points = attributes is None or any(attribute in attributes for attribute in crown_attributes)
+        uses_branch_points = attributes is None or "under_branch_height" in attributes
+
+        # without a classification, the crown and the branch points are identical and only need to be filtered once
+        same_points = branch_xyz is crown_xyz
+        if uses_crown_points:
+            crown_xyz, _ = statistical_outlier_removal(crown_xyz, outlier_removal_k, outlier_removal_std_multiplier)
+        if uses_branch_points and same_points and uses_crown_points:
+            branch_xyz = crown_xyz
+        elif uses_branch_points:
+            branch_xyz, _ = statistical_outlier_removal(branch_xyz, outlier_removal_k, outlier_removal_std_multiplier)
 
     if attributes is None or "bounding_box_size" in attributes:
         min_coords, max_coords = bounding_box(tree_xyz, **attribute_kwargs.get("bounding_box_size", {}))
@@ -418,37 +451,49 @@ def crown_polygon(
     return hull
 
 
-def crown_volume(crown_xyz: npt.NDArray, voxel_size: float = 0.5) -> float:
+def crown_volume(crown_xyz: npt.NDArray, voxel_size: float = 0.5, max_gap: Optional[float] = None) -> float:
     """
-    Computes the crown volume by summing the volumes of the 2.5D voxel columns spanned by the crown points. Each
-    column extends from the lowest to the highest voxel that contains crown points.
+    Computes the crown volume by summing the volumes of the 2.5D voxel columns spanned by the crown points. By
+    default, each column extends from the lowest to the highest voxel that contains crown points. To make the crown
+    volume more robust to outlier points (e.g., points far below the crown that were erroneously assigned to it), the
+    filling of the empty voxels within a column can be limited to vertical gaps of a maximum size.
 
     Args:
         crown_xyz: Coordinates of the points belonging to the tree crown.
         voxel_size: Edge length of the (cubic) voxels.
+        max_gap: Maximum size of the vertical gaps between voxels containing crown points that are counted as part
+            of the crown (in the units of :code:`crown_xyz`). The gap size is measured as the total height of the
+            empty voxels between two consecutive voxels of a column that contain crown points. Larger gaps are
+            excluded from the crown volume, so that an isolated outlier point adds only the volume of a single voxel
+            instead of the volume of the entire gap between the point and the crown. If set to zero, only the voxels
+            that contain crown points are counted. If :code:`None`, all gaps are filled, i.e., each column extends
+            from its lowest to its highest voxel that contains crown points.
 
     Returns:
         Crown volume. :code:`0.0` if :code:`crown_xyz` is empty.
+
+    Raises:
+        ValueError: If :code:`max_gap` is negative.
     """
+
+    if max_gap is not None and max_gap < 0:
+        raise ValueError(f"max_gap must be non-negative, but got {max_gap}.")
 
     if len(crown_xyz) == 0:
         return 0.0
 
-    bins = np.floor(crown_xyz / voxel_size).astype(np.int64)
-    volume = 0.0
+    # the unique voxels are sorted lexicographically, i.e., by column and then by height within each column
+    voxels = np.unique(np.floor(crown_xyz / voxel_size).astype(np.int64), axis=0)
 
-    sorting_indices = np.lexsort((bins[:, 1], bins[:, 0]))
-    bins_sorted = bins[sorting_indices]
+    # number of empty voxels between consecutive occupied voxels of the same (bin_x, bin_y) column
+    same_column = np.all(voxels[1:, :2] == voxels[:-1, :2], axis=1)
+    gaps = (voxels[1:, 2] - voxels[:-1, 2] - 1)[same_column]
 
-    # split into contiguous (bin_x, bin_y) columns
-    column_keys = bins_sorted[:, :2]
-    column_boundaries = np.any(column_keys[1:] != column_keys[:-1], axis=1)
-    split_idx = np.flatnonzero(column_boundaries) + 1
+    if max_gap is not None:
+        # the small offset avoids that gaps of exactly max_gap are excluded due to floating point errors
+        gaps = gaps[gaps <= np.floor(max_gap / voxel_size + 1e-9)]
 
-    for column_bins_z in np.split(bins_sorted[:, 2], split_idx):
-        volume += voxel_size**3 * (column_bins_z.max() - column_bins_z.min() + 1)
-
-    return float(volume)
+    return float(voxel_size**3 * (len(voxels) + gaps.sum()))
 
 
 def crown_width(crown_xyz: npt.NDArray) -> float:

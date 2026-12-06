@@ -1,7 +1,7 @@
 """Tests for pointtree.tree_attributes."""  # pylint: disable=too-many-lines
 
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -107,6 +107,41 @@ def generate_elliptical_stem_points(
         layer_idx += 1
 
     return np.concatenate(layers).astype(np.float64)
+
+
+def generate_tree_points_with_outliers() -> (
+    Tuple[npt.NDArray[np.float64], npt.NDArray[np.int64], npt.NDArray[np.float64], npt.NDArray[np.float64]]
+):
+    """
+    Generates the points of a tree that consists of a vertical stem (class ID 0), a box-shaped crown (class ID 1), and
+    a box-shaped branch region below the crown (class ID 2). In addition, one isolated outlier point far away from the
+    tree is assigned to the crown class and one to the branch class.
+
+    Returns:
+        :Tuple of four arrays:
+            - Coordinates of all points of the tree, including the outlier points.
+            - Semantic class ID of each point of the tree.
+            - Coordinates of the crown points without the outlier point.
+            - Coordinates of the branch points without the outlier point.
+    """
+
+    rng = np.random.default_rng(seed=0)
+    crown_xyz = rng.uniform([-1.0, -1.0, 5.0], [1.0, 1.0, 7.0], size=(500, 3))
+    branch_xyz = rng.uniform([-0.5, -0.5, 4.0], [0.5, 0.5, 5.0], size=(200, 3))
+    stem_xyz = generate_cylinder_points(radius=0.15, min_z=0.0, max_z=4.0)
+    # isolated points that were erroneously classified as crown and branch points
+    crown_outlier_xyz = np.array([[6.0, 0.0, 1.0]], dtype=np.float64)
+    branch_outlier_xyz = np.array([[0.0, 4.0, 0.5]], dtype=np.float64)
+    tree_xyz = np.concatenate([crown_xyz, crown_outlier_xyz, branch_xyz, branch_outlier_xyz, stem_xyz])
+    classification = np.concatenate(
+        [
+            np.full(len(crown_xyz) + 1, fill_value=1, dtype=np.int64),
+            np.full(len(branch_xyz) + 1, fill_value=2, dtype=np.int64),
+            np.full(len(stem_xyz), fill_value=0, dtype=np.int64),
+        ]
+    )
+
+    return tree_xyz, classification, crown_xyz, branch_xyz
 
 
 class TestBoundingBox:
@@ -291,6 +326,45 @@ class TestCrownVolume:
         voxel_volume = 1.0
 
         assert crown_volume(xyz, voxel_size=1.0) == pytest.approx(voxel_volume * (2 + 3))
+
+    @pytest.mark.parametrize(
+        "max_gap, expected_num_voxels",
+        [
+            (None, 12),  # all gaps are filled
+            (0.0, 5),  # only occupied voxels are counted
+            (0.4, 5),  # smaller than one voxel
+            (0.5, 6),  # the gap of one voxel is filled
+            (1.0, 6),
+            (2.5, 6),  # the gap of six voxels below the crown is still excluded
+            (3.0, 12),
+        ],
+    )
+    def test_max_gap(self, max_gap: Optional[float], expected_num_voxels: int):
+        # one column with an outlier point six voxels below a crown that contains a gap of one voxel, and a second
+        # column with a single occupied voxel
+        xyz = np.array(
+            [
+                [0.1, 0.1, 0.1],
+                [0.1, 0.1, 3.6],
+                [0.2, 0.2, 4.1],
+                [0.3, 0.3, 4.2],
+                [0.1, 0.1, 5.1],
+                [10.1, 10.1, 4.1],
+            ],
+            dtype=np.float64,
+        )
+
+        assert crown_volume(xyz, voxel_size=0.5, max_gap=max_gap) == pytest.approx(0.5**3 * expected_num_voxels)
+
+    def test_max_gap_floating_point_precision(self):
+        # the gap of three voxels has a size of 0.30000000000000004 when computed as 3 * 0.1
+        xyz = np.array([[0.05, 0.05, 0.05], [0.05, 0.05, 0.45]], dtype=np.float64)
+
+        assert crown_volume(xyz, voxel_size=0.1, max_gap=0.3) == pytest.approx(0.1**3 * 5)
+
+    def test_invalid_max_gap(self):
+        with pytest.raises(ValueError):
+            crown_volume(np.zeros((1, 3), dtype=np.float64), max_gap=-0.1)
 
 
 class TestCrownWidth:
@@ -1134,6 +1208,83 @@ class TestTreeAttributes:  # pylint: disable=too-many-public-methods
 
         with pytest.raises(ValueError):
             tree_attributes(tree_xyz, attributes=["tree_height"], ground_height_quantile=ground_height_quantile)
+
+    def test_outlier_removal(self):
+        tree_xyz, classification, crown_xyz, branch_xyz = generate_tree_points_with_outliers()
+        kwargs: Dict[str, Any] = {
+            "attributes": [
+                "crown_area",
+                "crown_base_height",
+                "crown_polygon",
+                "crown_volume",
+                "crown_width",
+                "under_branch_height",
+                "crown_points",
+                "branch_points",
+            ],
+            "classification": classification,
+            "stem_class_ids": [0],
+            "branch_class_ids": [2],
+            "leaf_class_ids": [1],
+            "ground_height": 0.0,
+            "attribute_kwargs": {"crown_base_height": {"outlier_quantile": None}},
+        }
+
+        attributes_unfiltered = tree_attributes(tree_xyz, **kwargs)
+        attributes_filtered = tree_attributes(tree_xyz, outlier_removal_k=5, **kwargs)
+
+        # without the filter, the outlier points distort the attributes
+        assert attributes_unfiltered["crown_width"] > 6.0
+        assert attributes_unfiltered["crown_base_height"] == pytest.approx(1.0)
+        assert attributes_unfiltered["under_branch_height"] == pytest.approx(0.5)
+
+        assert attributes_filtered["crown_width"] == pytest.approx(2.0, abs=0.1)
+        assert attributes_filtered["crown_area"] == pytest.approx(attributes_filtered["crown_polygon"].area)
+        assert attributes_filtered["crown_area"] <= 4.0
+        assert attributes_filtered["crown_base_height"] == pytest.approx(crown_xyz[:, 2].min(), abs=0.1)
+        assert attributes_filtered["crown_volume"] < attributes_unfiltered["crown_volume"]
+        assert attributes_filtered["under_branch_height"] == pytest.approx(branch_xyz[:, 2].min(), abs=0.1)
+        # the point counts refer to the unfiltered points
+        assert attributes_filtered["crown_points"] == len(crown_xyz) + 1
+        assert attributes_filtered["branch_points"] == len(branch_xyz) + 1
+
+    def test_outlier_removal_without_classification(self):
+        tree_xyz, _, crown_xyz, _ = generate_tree_points_with_outliers()
+
+        attributes = tree_attributes(
+            tree_xyz, attributes=["crown_width", "under_branch_height"], ground_height=0.0, outlier_removal_k=5
+        )
+
+        # both outlier points are removed from the points used for the crown and the branch attributes
+        assert attributes["crown_width"] == pytest.approx(2.0, abs=0.1)
+        assert attributes["under_branch_height"] == pytest.approx(0.0, abs=0.1)
+        assert crown_xyz[:, 2].min() > 1.0
+
+    def test_outlier_removal_is_applied_to_allometric_predictors(self):
+        tree_xyz, classification, _, _ = generate_tree_points_with_outliers()
+        # the stem diameter at breast height cannot be estimated because there are no stem points
+        classification[classification == 0] = 3
+        allometric_model = StemDiameterAllometricModel.jucker_2017()
+        kwargs: Dict[str, Any] = {
+            "attributes": ["stem_diameter"],
+            "classification": classification,
+            "stem_class_ids": [0],
+            "leaf_class_ids": [1],
+            "ground_height": 0.0,
+            "allometric_model": allometric_model,
+        }
+
+        attributes_unfiltered = tree_attributes(tree_xyz, **kwargs)
+        attributes_filtered = tree_attributes(tree_xyz, outlier_removal_k=5, **kwargs)
+
+        assert attributes_filtered["stem_diameter_1.3"] < attributes_unfiltered["stem_diameter_1.3"]
+
+    @pytest.mark.parametrize("outlier_removal_k", [0, -1])
+    def test_invalid_outlier_removal_k(self, outlier_removal_k: int):
+        tree_xyz, _ = self.make_tree()
+
+        with pytest.raises(ValueError):
+            tree_attributes(tree_xyz, attributes=["crown_width"], outlier_removal_k=outlier_removal_k)
 
     def test_without_classification_uses_all_points_for_every_attribute(self):
         tree_xyz, _ = self.make_tree()

@@ -24,6 +24,7 @@ import numpy.typing as npt
 import shapely
 from sklearn.decomposition import PCA
 
+from pointtree.operations import statistical_outlier_removal
 from pointtree.visualization import plot_fitted_shapes
 
 from .stem_diameter import (
@@ -67,6 +68,8 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
     ground_height_quantile: Optional[float] = 0.025,
     stem_diameter_filter_allometric_model: Optional[StemDiameterAllometricModel] = None,
     max_stem_diameter_deviation_factor: float = 3.0,
+    outlier_removal_k: Optional[int] = None,
+    outlier_removal_std_multiplier: float = 2.0,
 ) -> Dict[str, Any]:
     """
     Computes attributes for a single tree.
@@ -113,6 +116,15 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
             or smaller than the prediction of :code:`stem_diameter_filter_allometric_model` to be considered
             plausible. Must be greater than 1. Only used if :code:`stem_diameter_filter_allometric_model` is not
             :code:`None`.
+        outlier_removal_k: Number of neighboring points to consider for the statistical outlier filter (see
+            :code:`pointtree.operations.statistical_outlier_removal`) that is applied to the crown points and to the
+            branch points before computing the crown attributes (crown area, crown base height, crown polygon, crown
+            volume, and crown width) and the under branch height. The filter makes these attributes more robust to
+            isolated points that were erroneously assigned to the tree or to the wrong semantic class. The crown
+            points and the branch points are filtered separately. The filtering does not affect the reported numbers
+            of crown and branch points. Must be positive. If :code:`None`, no outlier filter is applied.
+        outlier_removal_std_multiplier: Multiplier for the standard deviation in the calculation of the distance
+            threshold of the statistical outlier filter. Only used if :code:`outlier_removal_k` is not :code:`None`.
 
     Returns:
         Dictionary containing the computed attributes. Depending on the requested :code:`attributes`, it contains
@@ -148,10 +160,13 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
           points. :code:`NaN` if :code:`classification` or the respective class IDs are not provided.
 
     Raises:
-        ValueError: If :code:`ground_height_quantile` is not in :math:`[0, 1]`, or if
+        ValueError: If :code:`ground_height_quantile` is not in :math:`[0, 1]`, if
             :code:`stem_diameter_filter_allometric_model` is provided and :code:`max_stem_diameter_deviation_factor`
-            is not greater than 1.
+            is not greater than 1, or if :code:`outlier_removal_k` is not positive.
     """
+
+    if outlier_removal_k is not None and outlier_removal_k <= 0:
+        raise ValueError(f"outlier_removal_k must be positive, but got {outlier_removal_k}.")
 
     if ground_height_quantile is not None and not 0.0 <= ground_height_quantile <= 1.0:
         raise ValueError(f"ground_height_quantile must be in [0, 1], but got {ground_height_quantile}.")
@@ -193,6 +208,24 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
                 tree_attributes_dict[attribute_name] = float("nan")
             else:
                 tree_attributes_dict[attribute_name] = len(attribute_xyz)
+
+    if outlier_removal_k is not None:
+        # the outlier filter is only applied to the point sets that are needed for the requested attributes
+        crown_attributes = ["crown_area", "crown_base_height", "crown_polygon", "crown_volume", "crown_width"]
+        if allometric_model is not None or stem_diameter_filter_allometric_model is not None:
+            # the crown width is a predictor of the allometric stem diameter models
+            crown_attributes.append("stem_diameter")
+        uses_crown_points = attributes is None or any(attribute in attributes for attribute in crown_attributes)
+        uses_branch_points = attributes is None or "under_branch_height" in attributes
+
+        # without a classification, the crown and the branch points are identical and only need to be filtered once
+        same_points = branch_xyz is crown_xyz
+        if uses_crown_points:
+            crown_xyz, _ = statistical_outlier_removal(crown_xyz, outlier_removal_k, outlier_removal_std_multiplier)
+        if uses_branch_points and same_points and uses_crown_points:
+            branch_xyz = crown_xyz
+        elif uses_branch_points:
+            branch_xyz, _ = statistical_outlier_removal(branch_xyz, outlier_removal_k, outlier_removal_std_multiplier)
 
     if attributes is None or "bounding_box_size" in attributes:
         min_coords, max_coords = bounding_box(tree_xyz, **attribute_kwargs.get("bounding_box_size", {}))

@@ -19,6 +19,7 @@ def fit_circles_and_ellipses_to_stem_layers(  # pylint: disable=too-many-locals,
     circle_fitting_method: Literal["ransac", "m-estimator"] = "ransac",
     bandwidth: float = 0.01,
     min_fitting_score: float = 100.0,
+    ransac_iterations: int = 1000,
     min_stem_diameter: float = 0.02,
     max_stem_diameter: float = 1.0,
     min_completeness_idx: Optional[float] = 0.3,
@@ -39,6 +40,9 @@ def fit_circles_and_ellipses_to_stem_layers(  # pylint: disable=too-many-locals,
             the M-estimator method, also for kernel density estimation.
         min_fitting_score: Minimum fitting score that circles must achieve in the circle fitting to be considered
             valid. Only used when :code:`circle_fitting_method` is set to :code:`"ransac"`.
+        ransac_iterations: Number of RANSAC iterations used for the circle fitting of each layer. Increasing the
+            number of iterations increases the probability of finding a fitting circle, but also increases the
+            runtime. Only used when :code:`circle_fitting_method` is set to :code:`"ransac"`.
         min_stem_diameter: Minimum circle / ellipse diameter to be considered a valid fit.
         max_stem_diameter: Maximum circle / ellipse diameter to be considered a valid fit.
         min_completeness_idx: Minimum circumferential completeness index that circles must have to be considered
@@ -71,7 +75,14 @@ def fit_circles_and_ellipses_to_stem_layers(  # pylint: disable=too-many-locals,
         |
         | :math:`N` = number of points
         | :math:`L` = number of layers
+
+    Raises:
+        ValueError: If :code:`circle_fitting_method` is :code:`"ransac"` and :code:`ransac_iterations` is smaller
+            than 1.
     """
+
+    if circle_fitting_method == "ransac" and ransac_iterations < 1:
+        raise ValueError(f"ransac_iterations must be at least 1, but got {ransac_iterations}.")
 
     num_layers = len(batch_lengths)
 
@@ -109,7 +120,7 @@ def fit_circles_and_ellipses_to_stem_layers(  # pylint: disable=too-many-locals,
             num_workers=num_workers,
         )
     else:
-        circle_detector = Ransac(bandwidth=bandwidth, min_fitting_score=min_fitting_score)
+        circle_detector = Ransac(bandwidth=bandwidth, iterations=ransac_iterations, min_fitting_score=min_fitting_score)
         circle_detector.detect(
             layer_xy,
             batch_lengths=batch_lengths,

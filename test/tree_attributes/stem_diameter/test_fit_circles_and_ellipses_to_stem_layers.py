@@ -86,6 +86,46 @@ class TestFitCirclesAndEllipsesToStemLayers:
         np.testing.assert_array_almost_equal(layer_circles_default_bounds[0], circles[0], decimal=3)
         np.testing.assert_array_equal(layer_circles_restricted_bounds[0], [-1, -1, -1])
 
+    def test_ransac_iterations(self):
+        num_layers = 20
+        circles = np.array([[0.0, 0.0, 0.3]])
+        random_generator = np.random.default_rng(seed=0)
+        layers = []
+        for layer in range(num_layers):
+            circle_points = generate_circle_points(circles, min_points=50, max_points=50, seed=layer)
+            # half of the points of each layer are outliers, so that a single RANSAC iteration is unlikely to sample
+            # only inliers
+            outlier_points = random_generator.uniform(-0.5, 0.5, size=(50, 2))
+            layers.append(np.concatenate([circle_points, outlier_points]))
+        layer_xy = np.concatenate(layers).astype(np.float64)
+        batch_lengths = np.array([len(layer) for layer in layers], dtype=np.int64)
+
+        layer_circles_many_iterations, _ = fit_circles_and_ellipses_to_stem_layers(
+            layer_xy, batch_lengths, min_completeness_idx=None, ransac_iterations=1000, seed=0
+        )
+        layer_circles_one_iteration, _ = fit_circles_and_ellipses_to_stem_layers(
+            layer_xy, batch_lengths, min_completeness_idx=None, ransac_iterations=1, seed=0
+        )
+
+        num_correct_many_iterations = np.isclose(layer_circles_many_iterations, circles, atol=0.01).all(axis=-1).sum()
+        num_correct_one_iteration = np.isclose(layer_circles_one_iteration, circles, atol=0.01).all(axis=-1).sum()
+        assert num_correct_many_iterations == num_layers
+        assert num_correct_one_iteration < num_layers // 2
+
+    @pytest.mark.parametrize("ransac_iterations", [0, -1])
+    def test_invalid_ransac_iterations(self, ransac_iterations: int):
+        circles = np.array([[0.0, 0.0, 0.3]])
+        layer_xy = generate_circle_points(circles, min_points=80, max_points=80, seed=1).astype(np.float64)
+        batch_lengths = np.array([len(layer_xy)], dtype=np.int64)
+
+        with pytest.raises(ValueError):
+            fit_circles_and_ellipses_to_stem_layers(layer_xy, batch_lengths, ransac_iterations=ransac_iterations)
+
+        # the number of RANSAC iterations is not validated if the M-estimator is used
+        fit_circles_and_ellipses_to_stem_layers(
+            layer_xy, batch_lengths, circle_fitting_method="m-estimator", ransac_iterations=ransac_iterations
+        )
+
     def test_ellipse_fitting_filters_by_axis_ratio(self):
         # axis ratio 0.9 / 1.0 = 0.9 is above the default threshold and should be kept
         near_circular_ellipse = np.array([0.0, 0.0, 1.0, 0.9, 0.0])

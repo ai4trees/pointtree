@@ -454,6 +454,33 @@ class TestStemDiameter:
 
         assert len(list(tmp_path.iterdir())) == 0
 
+    def test_ransac_iterations(self):
+        stem_xyz = generate_cylinder_points(radius=0.15, min_z=0.0, max_z=4.3, points_per_layer=100)
+        # half of the points of each layer are outliers, so that a single RANSAC iteration is unlikely to sample
+        # only inliers
+        random_generator = np.random.default_rng(seed=0)
+        outlier_xyz = np.column_stack(
+            [
+                random_generator.uniform(-0.5, 0.5, size=(len(stem_xyz), 2)),
+                random_generator.uniform(0.0, 4.3, size=len(stem_xyz)),
+            ]
+        )
+        stem_xyz = np.concatenate([stem_xyz, outlier_xyz])
+
+        diameters_many_iterations, _, _ = stem_diameter(stem_xyz, ransac_iterations=1000, random_seed=42, fit_gam=False)
+        diameters_one_iteration, _, _ = stem_diameter(stem_xyz, ransac_iterations=1, random_seed=42, fit_gam=False)
+
+        assert diameters_many_iterations[0] == pytest.approx(0.3, abs=0.01)
+        # with a single iteration, too few layers have a valid circle fit to estimate the stem diameter
+        assert np.isnan(diameters_one_iteration).all()
+
+    @pytest.mark.parametrize("ransac_iterations", [0, -1])
+    def test_invalid_ransac_iterations(self, ransac_iterations: int):
+        stem_xyz = generate_cylinder_points(radius=0.15, min_z=0.0, max_z=4.3)
+
+        with pytest.raises(ValueError):
+            stem_diameter(stem_xyz, ransac_iterations=ransac_iterations)
+
     @pytest.mark.parametrize("target_heights", [np.array([1.3, 2.0]), np.array([2.0])])
     @pytest.mark.parametrize("max_deviation_factor, expect_rejection", [(3.0, True), (20.0, False)])
     def test_filter_allometric_model(

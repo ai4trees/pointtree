@@ -550,6 +550,7 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
     filter_crown_width: Optional[float] = None,
     visualization_folder: Optional[Union[str, Path]] = None,
     fit_gam: bool = True,
+    ransac_iterations: int = 1000,
 ) -> Tuple[npt.NDArray, npt.NDArray, float]:
     r"""
     Estimates the stem diameter at the target height using the circle / ellipse fitting approach of the treeX algorithm
@@ -637,6 +638,9 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         fit_gam: Whether the stem diameters of the selected layers are to be refined by fitting a GAM. If
             :code:`False`, the diameters of the fitted circles or ellipses are used directly, which is faster but less
             accurate for stems with irregular cross-sections.
+        ransac_iterations: Number of RANSAC iterations used for the circle fitting of each layer. Increasing the
+            number of iterations increases the probability of finding a fitting circle, but also increases the
+            runtime. Only used when :code:`circle_fitting_method` is set to :code:`"ransac"`.
 
     Returns:
         :Tuple of three elements:
@@ -661,8 +665,12 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
 
     Raises:
         ValueError: If :code:`filter_allometric_model` is provided and :code:`max_deviation_factor` is not greater
-            than 1, or :code:`filter_tree_height` or :code:`filter_crown_width` is :code:`None`.
+            than 1, or :code:`filter_tree_height` or :code:`filter_crown_width` is :code:`None`, or if
+            :code:`circle_fitting_method` is :code:`"ransac"` and :code:`ransac_iterations` is smaller than 1.
     """
+    if circle_fitting_method == "ransac" and ransac_iterations < 1:
+        raise ValueError(f"ransac_iterations must be at least 1, but got {ransac_iterations}.")
+
     if filter_allometric_model is not None:
         if max_deviation_factor <= 1.0:
             raise ValueError(f"max_deviation_factor must be greater than 1, but got {max_deviation_factor}.")
@@ -713,6 +721,7 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         circle_fitting_method=circle_fitting_method,
         bandwidth=bandwidth,
         min_fitting_score=min_fitting_score,
+        ransac_iterations=ransac_iterations,
         min_stem_diameter=min_stem_diameter,
         max_stem_diameter=max_stem_diameter,
         min_completeness_idx=min_completeness_idx,

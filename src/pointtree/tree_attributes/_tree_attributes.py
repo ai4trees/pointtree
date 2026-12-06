@@ -418,37 +418,49 @@ def crown_polygon(
     return hull
 
 
-def crown_volume(crown_xyz: npt.NDArray, voxel_size: float = 0.5) -> float:
+def crown_volume(crown_xyz: npt.NDArray, voxel_size: float = 0.5, max_gap: Optional[float] = None) -> float:
     """
-    Computes the crown volume by summing the volumes of the 2.5D voxel columns spanned by the crown points. Each
-    column extends from the lowest to the highest voxel that contains crown points.
+    Computes the crown volume by summing the volumes of the 2.5D voxel columns spanned by the crown points. By
+    default, each column extends from the lowest to the highest voxel that contains crown points. To make the crown
+    volume more robust to outlier points (e.g., points far below the crown that were erroneously assigned to it), the
+    filling of the empty voxels within a column can be limited to vertical gaps of a maximum size.
 
     Args:
         crown_xyz: Coordinates of the points belonging to the tree crown.
         voxel_size: Edge length of the (cubic) voxels.
+        max_gap: Maximum size of the vertical gaps between voxels containing crown points that are counted as part
+            of the crown (in the units of :code:`crown_xyz`). The gap size is measured as the total height of the
+            empty voxels between two consecutive voxels of a column that contain crown points. Larger gaps are
+            excluded from the crown volume, so that an isolated outlier point adds only the volume of a single voxel
+            instead of the volume of the entire gap between the point and the crown. If set to zero, only the voxels
+            that contain crown points are counted. If :code:`None`, all gaps are filled, i.e., each column extends
+            from its lowest to its highest voxel that contains crown points.
 
     Returns:
         Crown volume. :code:`0.0` if :code:`crown_xyz` is empty.
+
+    Raises:
+        ValueError: If :code:`max_gap` is negative.
     """
+
+    if max_gap is not None and max_gap < 0:
+        raise ValueError(f"max_gap must be non-negative, but got {max_gap}.")
 
     if len(crown_xyz) == 0:
         return 0.0
 
-    bins = np.floor(crown_xyz / voxel_size).astype(np.int64)
-    volume = 0.0
+    # the unique voxels are sorted lexicographically, i.e., by column and then by height within each column
+    voxels = np.unique(np.floor(crown_xyz / voxel_size).astype(np.int64), axis=0)
 
-    sorting_indices = np.lexsort((bins[:, 1], bins[:, 0]))
-    bins_sorted = bins[sorting_indices]
+    # number of empty voxels between consecutive occupied voxels of the same (bin_x, bin_y) column
+    same_column = np.all(voxels[1:, :2] == voxels[:-1, :2], axis=1)
+    gaps = (voxels[1:, 2] - voxels[:-1, 2] - 1)[same_column]
 
-    # split into contiguous (bin_x, bin_y) columns
-    column_keys = bins_sorted[:, :2]
-    column_boundaries = np.any(column_keys[1:] != column_keys[:-1], axis=1)
-    split_idx = np.flatnonzero(column_boundaries) + 1
+    if max_gap is not None:
+        # the small offset avoids that gaps of exactly max_gap are excluded due to floating point errors
+        gaps = gaps[gaps <= np.floor(max_gap / voxel_size + 1e-9)]
 
-    for column_bins_z in np.split(bins_sorted[:, 2], split_idx):
-        volume += voxel_size**3 * (column_bins_z.max() - column_bins_z.min() + 1)
-
-    return float(volume)
+    return float(voxel_size**3 * (len(voxels) + gaps.sum()))
 
 
 def crown_width(crown_xyz: npt.NDArray) -> float:

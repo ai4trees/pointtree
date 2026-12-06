@@ -292,6 +292,45 @@ class TestCrownVolume:
 
         assert crown_volume(xyz, voxel_size=1.0) == pytest.approx(voxel_volume * (2 + 3))
 
+    @pytest.mark.parametrize(
+        "max_gap, expected_num_voxels",
+        [
+            (None, 12),  # all gaps are filled
+            (0.0, 5),  # only occupied voxels are counted
+            (0.4, 5),  # smaller than one voxel
+            (0.5, 6),  # the gap of one voxel is filled
+            (1.0, 6),
+            (2.5, 6),  # the gap of six voxels below the crown is still excluded
+            (3.0, 12),
+        ],
+    )
+    def test_max_gap(self, max_gap: Optional[float], expected_num_voxels: int):
+        # one column with an outlier point six voxels below a crown that contains a gap of one voxel, and a second
+        # column with a single occupied voxel
+        xyz = np.array(
+            [
+                [0.1, 0.1, 0.1],
+                [0.1, 0.1, 3.6],
+                [0.2, 0.2, 4.1],
+                [0.3, 0.3, 4.2],
+                [0.1, 0.1, 5.1],
+                [10.1, 10.1, 4.1],
+            ],
+            dtype=np.float64,
+        )
+
+        assert crown_volume(xyz, voxel_size=0.5, max_gap=max_gap) == pytest.approx(0.5**3 * expected_num_voxels)
+
+    def test_max_gap_floating_point_precision(self):
+        # the gap of three voxels has a size of 0.30000000000000004 when computed as 3 * 0.1
+        xyz = np.array([[0.05, 0.05, 0.05], [0.05, 0.05, 0.45]], dtype=np.float64)
+
+        assert crown_volume(xyz, voxel_size=0.1, max_gap=0.3) == pytest.approx(0.1**3 * 5)
+
+    def test_invalid_max_gap(self):
+        with pytest.raises(ValueError):
+            crown_volume(np.zeros((1, 3), dtype=np.float64), max_gap=-0.1)
+
 
 class TestCrownWidth:
     """Tests for pointtree.tree_attributes.crown_width."""

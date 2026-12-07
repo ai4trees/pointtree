@@ -521,6 +521,106 @@ class TestStemDiameter:
         np.testing.assert_array_almost_equal(layer_diameter_std, np.zeros_like(layer_diameter_std), decimal=3)
 
     @pytest.mark.parametrize("fit_gam", [True, False])
+    def test_return_layer_diameters(self, fit_gam: bool):
+        # the stem only covers the layers 2 to 7 of the eight layers
+        stem_xyz = generate_cylinder_points(radius=0.15, min_z=1.4, max_z=2.6, points_per_layer=100)
+        kwargs = {
+            "ground_height": 0.0,
+            "num_layers": 8,
+            "std_num_layers": 6,
+            "layer_start": 1.0,
+            "layer_height": 0.2,
+            "layer_overlap": 0.0,
+            "random_seed": 42,
+            "fit_gam": fit_gam,
+        }
+
+        diameters, completeness_indices, layer_diameter_std = stem_diameter(stem_xyz, **kwargs)
+        (
+            diameters_2,
+            completeness_indices_2,
+            layer_diameter_std_2,
+            layer_diameters,
+            selected_layers,
+            selected_layer_diameters,
+        ) = stem_diameter(stem_xyz, return_layer_diameters=True, **kwargs)
+
+        np.testing.assert_array_equal(diameters, diameters_2)
+        np.testing.assert_array_equal(completeness_indices, completeness_indices_2)
+        assert layer_diameter_std == layer_diameter_std_2
+
+        assert layer_diameters.shape == (8,)
+        assert np.isnan(layer_diameters[:2]).all()
+        np.testing.assert_allclose(layer_diameters[2:], 0.3, atol=0.01)
+        assert selected_layers.dtype == np.int64
+        np.testing.assert_array_equal(selected_layers, np.arange(2, 8))
+        assert selected_layer_diameters.shape == (6,)
+        np.testing.assert_allclose(selected_layer_diameters, 0.3, atol=0.01)
+        assert np.std(layer_diameters[selected_layers]) == pytest.approx(layer_diameter_std)
+        if not fit_gam:
+            np.testing.assert_array_equal(selected_layer_diameters, layer_diameters[selected_layers])
+
+    def test_return_layer_diameters_without_valid_layer_combination(self):
+        # the stem only covers three layers, so circles can be fitted but no combination of six layers exists
+        stem_xyz = generate_cylinder_points(radius=0.15, min_z=1.0, max_z=1.6, points_per_layer=100)
+
+        diameters, _, _, layer_diameters, selected_layers, selected_layer_diameters = stem_diameter(
+            stem_xyz,
+            ground_height=0.0,
+            num_layers=8,
+            std_num_layers=6,
+            layer_start=1.0,
+            layer_height=0.2,
+            layer_overlap=0.0,
+            random_seed=42,
+            return_layer_diameters=True,
+        )
+
+        assert np.isnan(diameters).all()
+        np.testing.assert_allclose(layer_diameters[:3], 0.3, atol=0.01)
+        assert np.isnan(layer_diameters[3:]).all()
+        np.testing.assert_array_equal(selected_layers, np.full(6, fill_value=-1))
+        assert selected_layer_diameters.shape == (6,)
+        assert np.isnan(selected_layer_diameters).all()
+
+    def test_return_layer_diameters_too_few_points(self):
+        stem_xyz = np.random.rand(5, 3).astype(np.float64)
+
+        _, _, _, layer_diameters, selected_layers, selected_layer_diameters = stem_diameter(
+            stem_xyz, min_points=15, num_layers=8, std_num_layers=6, return_layer_diameters=True
+        )
+
+        assert layer_diameters.shape == (8,)
+        assert np.isnan(layer_diameters).all()
+        np.testing.assert_array_equal(selected_layers, np.full(6, fill_value=-1))
+        assert selected_layer_diameters.shape == (6,)
+        assert np.isnan(selected_layer_diameters).all()
+
+    def test_return_layer_diameters_with_ellipse_fallback(self):
+        major_radius = 0.3
+        minor_radius = 0.2
+        stem_xyz = generate_elliptical_stem_points(
+            major_radius=major_radius, minor_radius=minor_radius, min_z=0.2, max_z=1.7
+        )
+
+        _, _, layer_diameter_std, layer_diameters, selected_layers, _ = stem_diameter(
+            stem_xyz,
+            std_num_layers=5,
+            num_layers=5,
+            layer_start=0.2,
+            layer_height=0.3,
+            layer_overlap=0.0,
+            max_std_diameter=0.02,
+            fit_ellipses=True,
+            return_layer_diameters=True,
+        )
+
+        # when the ellipse fallback is used, the diameters of the ellipses are returned
+        np.testing.assert_array_equal(selected_layers, np.arange(5))
+        np.testing.assert_allclose(layer_diameters, major_radius + minor_radius, atol=0.02)
+        assert np.std(layer_diameters) == pytest.approx(layer_diameter_std)
+
+    @pytest.mark.parametrize("fit_gam", [True, False])
     @pytest.mark.parametrize("fit_ellipses", [False, True])
     @pytest.mark.parametrize("use_pathlib", [True, False])
     def test_visualization(self, fit_gam: bool, fit_ellipses: bool, use_pathlib: bool, tmp_path: Path):
@@ -529,7 +629,7 @@ class TestStemDiameter:
         std_num_layers = 6
         visualization_folder = tmp_path / "tree_1"
 
-        stem_diameter(
+        _, _, _, _, selected_layers, _ = stem_diameter(
             stem_xyz,
             num_layers=num_layers,
             std_num_layers=std_num_layers,
@@ -537,16 +637,63 @@ class TestStemDiameter:
             fit_gam=fit_gam,
             random_seed=42,
             visualization_folder=visualization_folder if use_pathlib else str(visualization_folder),
+            return_layer_diameters=True,
         )
 
         file_names = {path.name for path in visualization_folder.iterdir()}
-        expected_circle_and_ellipse_file_names = {f"circle_layer_{layer}.png" for layer in range(num_layers)}
+        # a valid combination of circles exists, so the circles of the selected layers are marked in the file names
+        expected_circle_and_ellipse_file_names = {
+            f"circle_layer_{layer}_selected.png" if layer in selected_layers else f"circle_layer_{layer}.png"
+            for layer in range(num_layers)
+        }
         if fit_ellipses:
             expected_circle_and_ellipse_file_names.update({f"ellipse_layer_{layer}.png" for layer in range(num_layers)})
         gam_file_names = {file_name for file_name in file_names if file_name.startswith("gam_layer_")}
 
         assert len(gam_file_names) == (std_num_layers if fit_gam else 0)
         assert file_names == expected_circle_and_ellipse_file_names.union(gam_file_names)
+
+    def test_visualization_marks_selected_ellipses(self, tmp_path: Path):
+        stem_xyz = generate_elliptical_stem_points(major_radius=0.3, minor_radius=0.2, min_z=0.2, max_z=1.7)
+
+        # no valid combination of circles exists, so the ellipse fallback is used
+        diameters, _, _ = stem_diameter(
+            stem_xyz,
+            std_num_layers=5,
+            num_layers=5,
+            layer_start=0.2,
+            layer_height=0.3,
+            layer_overlap=0.0,
+            max_std_diameter=0.02,
+            fit_ellipses=True,
+            fit_gam=False,
+            random_seed=42,
+            visualization_folder=tmp_path,
+        )
+
+        file_names = {path.name for path in tmp_path.iterdir()}
+
+        assert not np.isnan(diameters).any()
+        assert {f"ellipse_layer_{layer}_selected.png" for layer in range(5)}.issubset(file_names)
+        assert not any(name.startswith("circle_") and name.endswith("_selected.png") for name in file_names)
+
+    def test_visualization_without_valid_layer_combination(self, tmp_path: Path):
+        # the stem only covers three layers, so circles can be fitted but no combination of six layers exists
+        stem_xyz = generate_cylinder_points(radius=0.15, min_z=1.0, max_z=1.6, points_per_layer=100)
+
+        stem_diameter(
+            stem_xyz,
+            ground_height=0.0,
+            num_layers=8,
+            std_num_layers=6,
+            layer_start=1.0,
+            layer_height=0.2,
+            layer_overlap=0.0,
+            random_seed=42,
+            visualization_folder=tmp_path,
+        )
+
+        assert {path.name for path in tmp_path.iterdir()} == {f"circle_layer_{layer}.png" for layer in range(3)}
 
     def test_no_visualization_without_valid_layers(self, tmp_path: Path):
         # all points are below the default layer_start of 1.0 m, so no layer contains enough points to fit a circle
@@ -810,6 +957,30 @@ class TestTreeAttributes:  # pylint: disable=too-many-public-methods
         assert not np.isnan(attributes["stem_diameter_layer_completeness"]).any()
         assert attributes["stem_diameter_layer_std"] == pytest.approx(0.0, abs=1e-3)
         np.testing.assert_allclose(attributes["stem_direction"], [0.0, 0.0, 1.0], atol=1e-6)
+
+    def test_stem_diameter_return_layer_diameters(self):
+        tree_xyz, classification = self.make_tree()
+
+        attributes = tree_attributes(
+            tree_xyz,
+            attributes=["stem_diameter"],
+            classification=classification,
+            stem_class_ids=[0],
+            attribute_kwargs={"stem_diameter": {"return_layer_diameters": True, "num_layers": 8}},
+        )
+
+        assert set(attributes.keys()) == {
+            "stem_diameter_1.3",
+            "stem_diameter_layer_completeness",
+            "stem_diameter_layer_std",
+            "stem_diameter_layer_diameters",
+            "stem_diameter_selected_layers",
+            "stem_diameter_selected_layer_diameters",
+        }
+        assert attributes["stem_diameter_layer_diameters"].shape == (8,)
+        assert attributes["stem_diameter_selected_layers"].shape == (6,)
+        assert (attributes["stem_diameter_selected_layers"] >= 0).all()
+        np.testing.assert_allclose(attributes["stem_diameter_selected_layer_diameters"], 0.3, atol=0.01)
 
     def test_point_counts(self):
         tree_xyz, classification = self.make_tree()

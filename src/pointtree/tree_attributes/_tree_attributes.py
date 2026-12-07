@@ -154,6 +154,11 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
           requested.
         - :code:`"stem_diameter_layer_std"`: Standard deviation of the diameters of the layers that were used to
           estimate the stem diameter (see :code:`stem_diameter`). Computed if :code:`"stem_diameter"` is requested.
+        - :code:`"stem_diameter_layer_diameters"`, :code:`"stem_diameter_selected_layers"`,
+          :code:`"stem_diameter_selected_layer_diameters"`: Diameters of the circles / ellipses fitted to all layers,
+          indices of the layers that were used to estimate the stem diameter, and the diameters of these layers (see
+          :code:`stem_diameter`). Computed if :code:`"stem_diameter"` is requested and
+          :code:`attribute_kwargs["stem_diameter"]["return_layer_diameters"]` is :code:`True`.
         - :code:`"stem_direction"`: See :code:`stem_direction`.
         - :code:`"tree_points"`: Number of points of the tree.
         - :code:`"stem_points"`, :code:`"branch_points"`, :code:`"crown_points"`: Number of stem, branch, and crown
@@ -272,6 +277,7 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
         target_heights = stem_diameter_kwargs.pop("target_heights", None)
         if target_heights is None:
             target_heights = np.array([1.3])
+        return_layer_diameters = stem_diameter_kwargs.pop("return_layer_diameters", False)
         if stem_diameter_filter_allometric_model is not None:
             stem_diameter_kwargs["filter_allometric_model"] = stem_diameter_filter_allometric_model
             stem_diameter_kwargs["max_deviation_factor"] = max_stem_diameter_deviation_factor
@@ -279,8 +285,19 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
                 _allometric_predictors(tree_attributes_dict, tree_xyz, crown_xyz, ground_height, attribute_kwargs)
             )
 
-        diameters, completeness_indices, layer_diameter_std = stem_diameter(
-            stem_xyz, ground_height=ground_height, target_heights=target_heights, **stem_diameter_kwargs
+        (
+            diameters,
+            completeness_indices,
+            layer_diameter_std,
+            layer_diameters,
+            selected_layers,
+            selected_layer_diameters,
+        ) = stem_diameter(
+            stem_xyz,
+            ground_height=ground_height,
+            target_heights=target_heights,
+            **stem_diameter_kwargs,
+            return_layer_diameters=True,
         )
 
         missing_breast_height_diameter = np.isnan(diameters) & np.isclose(target_heights, 1.3)
@@ -298,6 +315,10 @@ def tree_attributes(  # pylint: disable=too-many-arguments, too-many-branches, t
             tree_attributes_dict[f"stem_diameter_{round(float(height), 2)}"] = float(diameter)
         tree_attributes_dict["stem_diameter_layer_completeness"] = completeness_indices
         tree_attributes_dict["stem_diameter_layer_std"] = layer_diameter_std
+        if return_layer_diameters:
+            tree_attributes_dict["stem_diameter_layer_diameters"] = layer_diameters
+            tree_attributes_dict["stem_diameter_selected_layers"] = selected_layers
+            tree_attributes_dict["stem_diameter_selected_layer_diameters"] = selected_layer_diameters
 
     if attributes is None or "stem_direction" in attributes:
         tree_attributes_dict["stem_direction"] = stem_direction(stem_xyz, **attribute_kwargs.get("stem_direction", {}))
@@ -609,7 +630,9 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
     visualization_folder: Optional[Union[str, Path]] = None,
     fit_gam: bool = True,
     ransac_iterations: int = 1000,
-) -> Tuple[npt.NDArray, npt.NDArray, float]:
+    *,
+    return_layer_diameters: bool = False,
+) -> Tuple[Any, ...]:
     r"""
     Estimates the stem diameter at the target height using the circle / ellipse fitting approach of the treeX algorithm
     (see :code:`pointtree.instance_segmentation.TreeXAlgorithm`). :code:`num_layers` horizontal layers of height
@@ -688,7 +711,9 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         visualization_folder: Path of a directory in which to store visualizations of the shapes fitted to the
             horizontal layers. For each layer with a valid circle / ellipse fit, the points of the layer and the fitted
             circle / ellipse are plotted (files :code:`circle_layer_<layer>.png` and
-            :code:`ellipse_layer_<layer>.png`). If :code:`fit_gam` is :code:`True`, the stem outline predicted by the
+            :code:`ellipse_layer_<layer>.png`). The file names of the circles / ellipses of the selected combination
+            of layers are marked with the suffix :code:`_selected` (e.g., :code:`circle_layer_<layer>_selected.png`).
+            If :code:`fit_gam` is :code:`True`, the stem outline predicted by the
             GAM is plotted for each layer of the selected combination of layers (file :code:`gam_layer_<layer>.png`,
             or :code:`gam_layer_<layer>_invalid.png` if the GAM fit is invalid and the diameter of the circle or
             ellipse is used instead). Since the file names do not identify the tree, a separate directory should be
@@ -699,9 +724,11 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         ransac_iterations: Number of RANSAC iterations used for the circle fitting of each layer. Increasing the
             number of iterations increases the probability of finding a fitting circle, but also increases the
             runtime. Only used when :code:`circle_fitting_method` is set to :code:`"ransac"`.
+        return_layer_diameters: Whether the diameters of the individual layers and the indices of the layers that
+            were used to estimate the stem diameter are to be returned in addition.
 
     Returns:
-        :Tuple of three elements:
+        :Tuple of three elements, or of six elements if :code:`return_layer_diameters` is :code:`True`:
             - Estimated stem diameters at the target heights. :code:`NaN` if the diameter could not be estimated,
               e.g., because :code:`stem_xyz` does not contain enough points in at least :code:`std_num_layers`
               valid layers, or if it was rejected as implausible by :code:`filter_allometric_model`.
@@ -712,14 +739,29 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
             - Standard deviation of the diameters of the :code:`std_num_layers` layers that were used to estimate
               the stem diameter (see :code:`select_best_stem_layer_combination`). :code:`NaN` if the diameter could
               not be estimated.
+            - Diameters of the circles fitted to all :code:`num_layers` layers, or of the fitted ellipses if the
+              ellipse fallback was used. :code:`NaN` for layers without a valid circle / ellipse fit. These are the
+              diameters on which the selection of the layer combination is based. Only returned if
+              :code:`return_layer_diameters` is :code:`True`.
+            - Indices of the :code:`std_num_layers` layers that were used to estimate the stem diameter, in ascending
+              order. Layer :code:`i` covers the heights from :code:`layer_start + i * (layer_height - layer_overlap)`
+              to :code:`layer_start + i * (layer_height - layer_overlap) + layer_height` above the ground.
+              :code:`-1` if the diameter could not be estimated. Only returned if :code:`return_layer_diameters` is
+              :code:`True`.
+            - Diameters of the :code:`std_num_layers` layers that were used to estimate the stem diameter, i.e., the
+              diameters to which the linear model is fitted. If :code:`fit_gam` is :code:`True`, these are the
+              diameters predicted by the GAM (or the diameter of the circle or ellipse if the GAM fit is invalid),
+              so they can differ from the corresponding circle / ellipse diameters. :code:`NaN` if the diameter
+              could not be estimated. Only returned if :code:`return_layer_diameters` is :code:`True`.
 
     Shape:
-        - Output: :math:`(T)`, :math:`(L)`, scalar
+        - Output: :math:`(T)`, :math:`(L)`, scalar, :math:`(L')`, :math:`(L)`, :math:`(L)`
 
         | where
         |
         | :math:`T` = number of target heights
         | :math:`L` = number of layers used to estimate the stem diameters
+        | :math:`L'` = number of layers to which circles / ellipses are fitted
 
     Raises:
         ValueError: If :code:`filter_allometric_model` is provided and :code:`max_deviation_factor` is not greater
@@ -744,9 +786,20 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         visualization_folder = Path(visualization_folder)
 
     no_completeness_indices = np.full(std_num_layers, fill_value=np.nan)
+    layer_diameters = np.full(num_layers, fill_value=np.nan)
+    num_outputs = 6 if return_layer_diameters else 3
+    # return value if the stem diameter cannot be estimated (layer_diameters is updated in-place later)
+    no_estimate: Tuple[Any, ...] = (
+        np.full_like(target_heights, fill_value=np.nan),
+        no_completeness_indices,
+        float("nan"),
+        layer_diameters,
+        np.full(std_num_layers, fill_value=-1, dtype=np.int64),
+        np.full(std_num_layers, fill_value=np.nan),
+    )[:num_outputs]
 
     if len(stem_xyz) < min_points:
-        return np.full_like(target_heights, fill_value=np.nan), no_completeness_indices, float("nan")
+        return no_estimate
 
     if ground_height is not None:
         height_above_ground = stem_xyz[:, 2] - ground_height
@@ -766,7 +819,7 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
             batch_lengths[layer] = mask.sum()
 
     if len(xy_batches) == 0:
-        return np.full_like(target_heights, fill_value=np.nan), no_completeness_indices, float("nan")
+        return no_estimate
 
     stem_layer_xy = np.concatenate(xy_batches, axis=0).astype(np.float64)
     stem_layer_xy = np.asfortranarray(stem_layer_xy)
@@ -788,31 +841,12 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         seed=random_seed,
     )
 
-    if isinstance(visualization_folder, Path):
-        plot_fitted_shapes(
-            stem_layer_xy,
-            batch_lengths,
-            [
-                visualization_folder / f"circle_layer_{layer}.png" if layer_circles[layer, 2] != -1 else None
-                for layer in range(num_layers)
-            ],
-            circles=layer_circles,
-        )
-        plot_fitted_shapes(
-            stem_layer_xy,
-            batch_lengths,
-            [
-                visualization_folder / f"ellipse_layer_{layer}.png" if layer_ellipses[layer, 2] != -1 else None
-                for layer in range(num_layers)
-            ],
-            ellipses=layer_ellipses,
-        )
-
     existing_circle_layers = np.flatnonzero(layer_circles[:, 2] != -1)
     best_combination, layer_diameter_std = select_best_stem_layer_combination(
         existing_circle_layers, layer_circles[:, 2] * 2, std_num_layers, max_std_diameter
     )
     use_circles = True
+    layer_diameters[existing_circle_layers] = layer_circles[existing_circle_layers, 2] * 2
 
     if best_combination is None and fit_ellipses:
         existing_ellipse_layers = np.flatnonzero(layer_ellipses[:, 2] != -1)
@@ -820,9 +854,28 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
             existing_ellipse_layers, layer_ellipses[:, 2:4].sum(axis=-1), std_num_layers, max_std_diameter
         )
         use_circles = False
+        if best_combination is not None:
+            layer_diameters[:] = np.where(layer_ellipses[:, 2] != -1, layer_ellipses[:, 2:4].sum(axis=-1), np.nan)
+
+    if isinstance(visualization_folder, Path):
+        selected_layers = set() if best_combination is None else set(best_combination.tolist())
+        for shape, shapes, is_used in [
+            ("circle", layer_circles, use_circles),
+            ("ellipse", layer_ellipses, not use_circles),
+        ]:
+            file_paths: List[Optional[Path]] = []
+            for layer in range(num_layers):
+                # the file names of the shapes that were selected for the diameter estimation are marked with a suffix
+                suffix = "_selected" if is_used and layer in selected_layers else ""
+                has_shape = shapes[layer, 2] != -1
+                file_paths.append(visualization_folder / f"{shape}_layer_{layer}{suffix}.png" if has_shape else None)
+            if shape == "circle":
+                plot_fitted_shapes(stem_layer_xy, batch_lengths, file_paths, circles=shapes)
+            else:
+                plot_fitted_shapes(stem_layer_xy, batch_lengths, file_paths, ellipses=shapes)
 
     if best_combination is None:
-        return np.full_like(target_heights, fill_value=np.nan), no_completeness_indices, float("nan")
+        return no_estimate
 
     circles_or_ellipses = layer_circles[best_combination] if use_circles else layer_ellipses[best_combination]
     centers = circles_or_ellipses[:, :2]
@@ -853,7 +906,7 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         # the plausibility check requires the diameter at breast height, so it is estimated additionally
         estimation_heights = np.append(estimation_heights, 1.3)
 
-    diameters, _, gam_diameters, polygon_vertices_per_layer = estimate_stem_diameter(
+    diameters, selected_layer_diameters, gam_diameters, polygon_vertices_per_layer = estimate_stem_diameter(
         combination_layer_xy,
         combination_batch_lengths,
         centers,
@@ -892,7 +945,14 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         )[0]:
             diameters = np.full_like(diameters, fill_value=np.nan)
 
-    return diameters[: len(target_heights)], completeness_indices, layer_diameter_std
+    return (
+        diameters[: len(target_heights)],
+        completeness_indices,
+        layer_diameter_std,
+        layer_diameters,
+        np.asarray(best_combination, dtype=np.int64),
+        selected_layer_diameters,
+    )[:num_outputs]
 
 
 def stem_direction(stem_xyz: npt.NDArray) -> npt.NDArray:

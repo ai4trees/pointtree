@@ -711,7 +711,9 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         visualization_folder: Path of a directory in which to store visualizations of the shapes fitted to the
             horizontal layers. For each layer with a valid circle / ellipse fit, the points of the layer and the fitted
             circle / ellipse are plotted (files :code:`circle_layer_<layer>.png` and
-            :code:`ellipse_layer_<layer>.png`). If :code:`fit_gam` is :code:`True`, the stem outline predicted by the
+            :code:`ellipse_layer_<layer>.png`). The file names of the circles / ellipses of the selected combination
+            of layers are marked with the suffix :code:`_selected` (e.g., :code:`circle_layer_<layer>_selected.png`).
+            If :code:`fit_gam` is :code:`True`, the stem outline predicted by the
             GAM is plotted for each layer of the selected combination of layers (file :code:`gam_layer_<layer>.png`,
             or :code:`gam_layer_<layer>_invalid.png` if the GAM fit is invalid and the diameter of the circle or
             ellipse is used instead). Since the file names do not identify the tree, a separate directory should be
@@ -839,26 +841,6 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         seed=random_seed,
     )
 
-    if isinstance(visualization_folder, Path):
-        plot_fitted_shapes(
-            stem_layer_xy,
-            batch_lengths,
-            [
-                visualization_folder / f"circle_layer_{layer}.png" if layer_circles[layer, 2] != -1 else None
-                for layer in range(num_layers)
-            ],
-            circles=layer_circles,
-        )
-        plot_fitted_shapes(
-            stem_layer_xy,
-            batch_lengths,
-            [
-                visualization_folder / f"ellipse_layer_{layer}.png" if layer_ellipses[layer, 2] != -1 else None
-                for layer in range(num_layers)
-            ],
-            ellipses=layer_ellipses,
-        )
-
     existing_circle_layers = np.flatnonzero(layer_circles[:, 2] != -1)
     best_combination, layer_diameter_std = select_best_stem_layer_combination(
         existing_circle_layers, layer_circles[:, 2] * 2, std_num_layers, max_std_diameter
@@ -874,6 +856,23 @@ def stem_diameter(  # pylint: disable=too-many-locals, too-many-arguments, too-m
         use_circles = False
         if best_combination is not None:
             layer_diameters[:] = np.where(layer_ellipses[:, 2] != -1, layer_ellipses[:, 2:4].sum(axis=-1), np.nan)
+
+    if isinstance(visualization_folder, Path):
+        selected_layers = set() if best_combination is None else set(best_combination.tolist())
+        for shape, shapes, is_used in [
+            ("circle", layer_circles, use_circles),
+            ("ellipse", layer_ellipses, not use_circles),
+        ]:
+            file_paths: List[Optional[Path]] = []
+            for layer in range(num_layers):
+                # the file names of the shapes that were selected for the diameter estimation are marked with a suffix
+                suffix = "_selected" if is_used and layer in selected_layers else ""
+                has_shape = shapes[layer, 2] != -1
+                file_paths.append(visualization_folder / f"{shape}_layer_{layer}{suffix}.png" if has_shape else None)
+            if shape == "circle":
+                plot_fitted_shapes(stem_layer_xy, batch_lengths, file_paths, circles=shapes)
+            else:
+                plot_fitted_shapes(stem_layer_xy, batch_lengths, file_paths, ellipses=shapes)
 
     if best_combination is None:
         return no_estimate

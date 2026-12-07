@@ -629,7 +629,7 @@ class TestStemDiameter:
         std_num_layers = 6
         visualization_folder = tmp_path / "tree_1"
 
-        stem_diameter(
+        _, _, _, _, selected_layers, _ = stem_diameter(
             stem_xyz,
             num_layers=num_layers,
             std_num_layers=std_num_layers,
@@ -637,16 +637,63 @@ class TestStemDiameter:
             fit_gam=fit_gam,
             random_seed=42,
             visualization_folder=visualization_folder if use_pathlib else str(visualization_folder),
+            return_layer_diameters=True,
         )
 
         file_names = {path.name for path in visualization_folder.iterdir()}
-        expected_circle_and_ellipse_file_names = {f"circle_layer_{layer}.png" for layer in range(num_layers)}
+        # a valid combination of circles exists, so the circles of the selected layers are marked in the file names
+        expected_circle_and_ellipse_file_names = {
+            f"circle_layer_{layer}_selected.png" if layer in selected_layers else f"circle_layer_{layer}.png"
+            for layer in range(num_layers)
+        }
         if fit_ellipses:
             expected_circle_and_ellipse_file_names.update({f"ellipse_layer_{layer}.png" for layer in range(num_layers)})
         gam_file_names = {file_name for file_name in file_names if file_name.startswith("gam_layer_")}
 
         assert len(gam_file_names) == (std_num_layers if fit_gam else 0)
         assert file_names == expected_circle_and_ellipse_file_names.union(gam_file_names)
+
+    def test_visualization_marks_selected_ellipses(self, tmp_path: Path):
+        stem_xyz = generate_elliptical_stem_points(major_radius=0.3, minor_radius=0.2, min_z=0.2, max_z=1.7)
+
+        # no valid combination of circles exists, so the ellipse fallback is used
+        diameters, _, _ = stem_diameter(
+            stem_xyz,
+            std_num_layers=5,
+            num_layers=5,
+            layer_start=0.2,
+            layer_height=0.3,
+            layer_overlap=0.0,
+            max_std_diameter=0.02,
+            fit_ellipses=True,
+            fit_gam=False,
+            random_seed=42,
+            visualization_folder=tmp_path,
+        )
+
+        file_names = {path.name for path in tmp_path.iterdir()}
+
+        assert not np.isnan(diameters).any()
+        assert {f"ellipse_layer_{layer}_selected.png" for layer in range(5)}.issubset(file_names)
+        assert not any(name.startswith("circle_") and name.endswith("_selected.png") for name in file_names)
+
+    def test_visualization_without_valid_layer_combination(self, tmp_path: Path):
+        # the stem only covers three layers, so circles can be fitted but no combination of six layers exists
+        stem_xyz = generate_cylinder_points(radius=0.15, min_z=1.0, max_z=1.6, points_per_layer=100)
+
+        stem_diameter(
+            stem_xyz,
+            ground_height=0.0,
+            num_layers=8,
+            std_num_layers=6,
+            layer_start=1.0,
+            layer_height=0.2,
+            layer_overlap=0.0,
+            random_seed=42,
+            visualization_folder=tmp_path,
+        )
+
+        assert {path.name for path in tmp_path.iterdir()} == {f"circle_layer_{layer}.png" for layer in range(3)}
 
     def test_no_visualization_without_valid_layers(self, tmp_path: Path):
         # all points are below the default layer_start of 1.0 m, so no layer contains enough points to fit a circle
